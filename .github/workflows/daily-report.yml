@@ -439,18 +439,26 @@ jobs:
       - name: Push snapshot
         if: steps.snapshot.outputs.changed == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           PRIVATE_REPO_WRITE_KEY: ${{ secrets.PRIVATE_REPO_WRITE_KEY }}
           # a rehearsal repository sets SNAPSHOT_BRANCH so its snapshots never land on the live private main
           SNAPSHOT_BRANCH: ${{ vars.SNAPSHOT_BRANCH || 'main' }}
         run: |
           key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
+          known=$(mktemp)
+          trap 'rm -f "$key" "$known"' EXIT
           chmod 600 "$key"
           printf '%s' "$PRIVATE_REPO_WRITE_KEY" > "$key"
+          # actions/checkout deletes its own known_hosts after checkout; trust GitHub's published host keys
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$known"
+          test -s "$known"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known"
+          # only these fixed git/ssh phrases are printed; the rest of the output stays private
+          causes() { grep -oE 'Host key verification failed|Permission denied \(publickey\)|Could not read from remote repository|CONFLICT|unrelated histories|shallow|rejected|non-fast-forward' /tmp/private-push.log | sort -u | tr '\n' ';' >&2 || true; }
           status=0
-          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes"
           if [ "$SNAPSHOT_BRANCH" = main ]; then
             if ! git pull --rebase -X theirs origin main > /tmp/private-push.log 2>&1; then
+              causes
               rm -f /tmp/private-push.log
               echo "Snapshot rebase failed; private output withheld" >&2
               exit 1
@@ -459,6 +467,7 @@ jobs:
           else
             git push --force origin "HEAD:refs/heads/$SNAPSHOT_BRANCH" > /tmp/private-push.log 2>&1 || status=$?
           fi
+          if [ "$status" != 0 ]; then causes; fi
           rm -f /tmp/private-push.log
           if [ "$status" != 0 ]; then
             echo "Snapshot push failed with exit code $status; output withheld" >&2
