@@ -419,7 +419,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/history/ data/guilds/ data/crawl-fallback/ > /tmp/private-git.log 2>&1
+          git add -A -- data/history/ > /tmp/private-git.log 2>&1
+          # crawl-fallback exists only after a fallback crawl; data/guilds is ignored and ships only in the encrypted history archive
+          if [ -d data/crawl-fallback ]; then git add -A -- data/crawl-fallback/ >> /tmp/private-git.log 2>&1; fi
           if git diff --cached --quiet; then
             rm -f /tmp/private-git.log
             echo "Snapshot unchanged"
