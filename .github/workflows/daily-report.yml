@@ -1,0 +1,493 @@
+name: Daily report
+
+on:
+  schedule:
+    - cron: "7 20 * * *"
+    - cron: "7 2 * * *"
+    - cron: "7 8 * * *"
+    - cron: "7 14 * * *"
+  workflow_dispatch:
+    inputs:
+      crawl:
+        description: "Crawl the data source before building"
+        type: boolean
+        default: false
+      daily:
+        description: "Crawl only worlds whose source timestamp changed, even when crawl=false"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  GH_REPO: moooohung/artifact-runner
+
+concurrency:
+  # One run at a time: a cron, a poller dispatch and a manual run never crawl or publish in parallel. GitHub keeps one
+  # pending run and a newer trigger replaces it, so a waiting manual run can be dropped by a cron or dispatch (and the
+  # reverse); re-run a manual rebuild if one was waiting when another trigger arrived.
+  group: daily-report
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: source
+    env:
+      SOURCE_BASE_URL: ${{ secrets.SOURCE_BASE_URL }}
+      SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
+      SITE_ORIGIN: ${{ secrets.SITE_ORIGIN }}
+    outputs:
+      daily: ${{ steps.pick.outputs.daily }}
+      needed: ${{ steps.plan.outputs.needed }}
+    steps:
+      - uses: actions/checkout@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          repository: moooohung/tidepool
+          ref: main
+          path: source
+          ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
+          persist-credentials: false
+      - id: pick
+        run: |
+          if [ "${{ github.event_name }}" = schedule ] || [ "${{ inputs.daily }}" = true ]; then
+            echo "daily=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "daily=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.pick.outputs.daily == 'true'
+        name: Mask configured hosts
+        run: node tools/mask-source-hosts.mjs
+      - if: steps.pick.outputs.daily == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - if: steps.pick.outputs.daily == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: source
+      - if: steps.pick.outputs.daily == 'true'
+        name: Set up Chrome for source probes
+        run: |
+          google-chrome --version
+          if ! command -v Xvfb >/dev/null || ! command -v xdpyinfo >/dev/null; then
+            sudo apt-get update -q && sudo apt-get install -yq xvfb x11-utils
+          fi
+          Xvfb :99 -screen 0 1280x900x24 -noreset > /tmp/xvfb.log 2>&1 &
+          for i in $(seq 50); do
+            test -S /tmp/.X11-unix/X99 && break
+            sleep 0.1
+          done
+          test -S /tmp/.X11-unix/X99 || { cat /tmp/xvfb.log; exit 1; }
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+      - if: steps.pick.outputs.daily == 'true'
+        name: Reach the data source through Cloudflare WARP
+        timeout-minutes: 10
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -q && sudo apt-get install -yq cloudflare-warp
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos proxy port 40000
+          warp-cli --accept-tos connect
+          for i in $(seq 30); do warp-cli --accept-tos status | grep -q Connected && break; sleep 2; done
+          curl -fsS --max-time 30 --proxy socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -x 'warp=on'
+          echo "SOURCE_PROXY=socks5h://127.0.0.1:40000" >> "$GITHUB_ENV"
+      - if: steps.pick.outputs.daily == 'true'
+        name: Install age for guild registry
+        run: sudo apt-get update -q && sudo apt-get install -yq age > /dev/null
+      - if: steps.pick.outputs.daily == 'true'
+        name: Download enabled guild registry
+        env:
+          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+          SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
+        run: |
+          test -n "$MEKI_ACTIONS_AGE_IDENTITY"
+          test -n "$SOURCE_REGISTRY_URL"
+          mkdir -p .private
+          status=$(curl -sS --max-time 30 -o .private/guilds.json.age -w '%{http_code}' "$SOURCE_REGISTRY_URL")
+          if [ "$status" = 404 ] && [ "$(cat .private/guilds.json.age)" = "404 Not Found" ]; then
+            echo 'MEKI_GUILDS_FILE=' >> "$GITHUB_ENV"
+          elif [ "$status" = 200 ]; then
+            identity=$(mktemp)
+            trap 'rm -f "$identity"' EXIT
+            chmod 600 "$identity"
+            printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
+            age -d -i "$identity" -o .private/guilds.json .private/guilds.json.age
+          else
+            echo "Registry download failed with HTTP $status" >&2
+            exit 1
+          fi
+      - if: steps.pick.outputs.daily == 'true'
+        uses: actions/setup-node@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          node-version: 26
+      - if: steps.pick.outputs.daily == 'true'
+        name: Download stored guild history for comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+        run: |
+          assets=$(gh api "repos/${{ github.repository }}/releases/tags/site" --jq '.assets[].name')
+          history=""
+          for name in history.tar.gz.age history-next.tar.gz.age; do
+            if printf '%s\n' "$assets" | grep -Fxq "$name"; then history="$name"; break; fi
+          done
+          if [ -n "$history" ]; then
+            gh release download site -p "$history" --dir .private
+            identity=$(mktemp)
+            trap 'rm -f "$identity"' EXIT
+            chmod 600 "$identity"
+            printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
+            age -d -i "$identity" -o .private/history.tar.gz ".private/$history"
+            tar -tzf .private/history.tar.gz > .private/history-files.txt
+            if grep -Evq '^(data/guilds|dist)/' .private/history-files.txt; then
+              echo "History archive paths are invalid" >&2
+              exit 1
+            fi
+            tar -xzf .private/history.tar.gz -C .
+            node tools/check-history-archive.mjs .private/history.tar.gz . > /tmp/private-check.log 2>&1
+            node tools/check-history-portraits.mjs >> /tmp/private-check.log 2>&1
+            rm -f /tmp/private-check.log
+          fi
+      - if: steps.pick.outputs.daily == 'true'
+        id: plan
+        name: Probe world timestamps
+        timeout-minutes: 5
+        run: |
+          # the registry step clears MEKI_GUILDS_FILE when the registry is not deployed; a step env would override that
+          export MEKI_GUILDS_FILE="${MEKI_GUILDS_FILE-.private/guilds.json}"
+          set +e
+          cargo run --release -- probe-worlds > /tmp/private-command.log 2>&1
+          status=$?
+          set -e
+          rm -f /tmp/private-command.log
+          if [ "$status" = 10 ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = 0 ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Private probe failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - if: always() && steps.pick.outputs.daily == 'true' && steps.plan.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: crawl-plan
+          path: source/data/crawl-plan.json
+          if-no-files-found: error
+          retention-days: 1
+  report:
+    environment: snapshot-push
+    needs: probe
+    # a failed probe job must not lose the trigger: crawl as if the plan said so (the crawl itself still fails open)
+    if: >-
+      always() && needs.probe.result != 'cancelled' &&
+      (needs.probe.result == 'failure' || needs.probe.outputs.needed == 'true' || needs.probe.outputs.daily != 'true')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: source
+    env:
+      SOURCE_BASE_URL: ${{ secrets.SOURCE_BASE_URL }}
+      SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
+      SITE_ORIGIN: ${{ secrets.SITE_ORIGIN }}
+      MEKI_PRIVATE_KEY: ${{ secrets.MEKI_PRIVATE_KEY }}
+      MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
+      MEKI_GUILDS_FILE: .private/guilds.json
+      MEKI_ACTIONS_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
+    steps:
+      - uses: actions/checkout@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          repository: moooohung/tidepool
+          ref: main
+          path: source
+          ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
+          persist-credentials: false
+      - name: Mask configured hosts
+        run: node tools/mask-source-hosts.mjs
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: source
+      - name: Set up Chrome and Xvfb
+        if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        run: |
+          google-chrome --version
+          if ! command -v Xvfb >/dev/null || ! command -v xdpyinfo >/dev/null; then
+            sudo apt-get update -q && sudo apt-get install -yq xvfb x11-utils
+          fi
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          Xvfb :99 -screen 0 1280x900x24 -noreset > /tmp/xvfb.log 2>&1 &
+          for i in $(seq 50); do
+            test -S /tmp/.X11-unix/X99 && break
+            sleep 0.1
+          done
+          test -S /tmp/.X11-unix/X99 || { cat /tmp/xvfb.log; exit 1; }
+          DISPLAY=:99 xdpyinfo > /dev/null
+      - uses: actions/setup-node@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+      - run: npm ci
+      - name: Download avatar library
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view avatar-library > /dev/null 2>&1; then
+            mkdir -p .cache/avatar-parts/current
+            gh release download avatar-library --pattern avatar-library.tar.gz --output .cache/avatar-library.tar.gz
+            tar -xzf .cache/avatar-library.tar.gz -C .cache/avatar-parts/current
+          else
+            echo "avatar-library release is absent; keeping portraits"
+          fi
+      - name: Require member access key
+        env:
+          MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
+        run: |
+          test -n "$MEKI_PRIVATE_KEY"
+          test -n "${MEKI_SUB_MASTERS//[[:space:],]/}"
+      - name: Reach the data source through Cloudflare WARP
+        if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        timeout-minutes: 10
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -q && sudo apt-get install -yq cloudflare-warp
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos proxy port 40000
+          warp-cli --accept-tos connect
+          for i in $(seq 30); do warp-cli --accept-tos status | grep -q Connected && break; sleep 2; done
+          curl -fsS --max-time 30 --proxy socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -x 'warp=on'
+          echo "SOURCE_PROXY=socks5h://127.0.0.1:40000" >> "$GITHUB_ENV"
+      # without a plan (probe job failed) the crawl falls back to crawling every guild
+      - name: Download probe results
+        if: needs.probe.outputs.daily == 'true' && needs.probe.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: crawl-plan
+          path: source/data
+      - name: Install age
+        run: sudo apt-get update -q && sudo apt-get install -yq age > /dev/null
+      - name: Download private build inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+          SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
+        run: |
+          test -n "$MEKI_ACTIONS_AGE_IDENTITY"
+          test -n "$SOURCE_REGISTRY_URL"
+          mkdir -p .private data/guilds
+          status=$(curl -sS --max-time 30 -o .private/guilds.json.age -w '%{http_code}' "$SOURCE_REGISTRY_URL")
+          # the site's own 404 body; any other 404 (a proxy or error page) is not proof the registry is absent
+          if [ "$status" = 404 ] && [ "$(cat .private/guilds.json.age)" = "404 Not Found" ]; then
+            echo "Registry not deployed; using config.toml only"
+            echo 'MEKI_GUILDS_FILE=' >> "$GITHUB_ENV"
+          elif [ "$status" != 200 ]; then
+            echo "Registry download failed with HTTP $status" >&2
+            exit 1
+          fi
+          identity=$(mktemp)
+          chmod 600 "$identity"
+          trap 'rm -f "$identity"' EXIT
+          printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
+          if [ "$status" = 200 ]; then
+            age -d -i "$identity" -o "$MEKI_GUILDS_FILE" .private/guilds.json.age
+          fi
+          if gh api "repos/${{ github.repository }}/releases/tags/site" > .private/site-release.json 2> .private/release-error; then
+            assets=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".private/site-release.json", "utf8")).assets.map((asset) => asset.name).join("\n"))')
+          elif grep -q 'HTTP 404' .private/release-error; then
+            assets=""
+          else
+            echo "Release metadata request failed; output withheld" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$assets" | grep -Fxq 'site.tar.gz'; then
+            echo 'MEKI_LEGACY_SITE=1' >> "$GITHUB_ENV"
+          fi
+          # history-next holds the same archive and is uploaded first, so it covers an upload cut off mid-replace
+          history=""
+          for name in history.tar.gz.age history-next.tar.gz.age; do
+            if printf '%s\n' "$assets" | grep -Fxq "$name"; then history="$name"; break; fi
+          done
+          if [ -n "$history" ]; then
+            gh release download site -p "$history" --dir .private
+            age -d -i "$identity" -o .private/history.tar.gz ".private/$history"
+            tar -tzf .private/history.tar.gz > .private/history-files.txt
+            if grep -Evq '^(data/guilds|dist)/' .private/history-files.txt; then
+              echo "History archive paths are invalid" >&2
+              exit 1
+            fi
+            tar -xzf .private/history.tar.gz -C .
+            node tools/check-history-archive.mjs .private/history.tar.gz . > /tmp/private-check.log 2>&1
+            node tools/check-history-portraits.mjs >> /tmp/private-check.log 2>&1
+            rm -f /tmp/private-check.log
+          else
+            echo "No stored history; starting empty"
+          fi
+          rm -f "$identity"
+          trap - EXIT
+      - if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        id: crawl
+        name: Crawl with Chrome
+        timeout-minutes: 15
+        env:
+          MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
+        run: |
+          # exit 3: the default guild kept yesterday's snapshot; publish the rest, then fail in the last step
+          status=0
+          cargo run --release -- all > /tmp/private-command.log 2>&1 || status=$?
+          rm -f /tmp/private-command.log
+          if [ "$status" = 3 ]; then
+            echo "DEFAULT_CRAWL_FAILED=1" >> "$GITHUB_ENV"
+          elif [ "$status" != 0 ]; then
+            echo "Private crawl failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - name: Rebuild from snapshot
+        if: needs.probe.outputs.daily != 'true' && !inputs.crawl && needs.probe.result != 'failure'
+        run: |
+          status=0
+          cargo run --release -- analyze > /tmp/private-command.log 2>&1 || status=$?
+          rm -f /tmp/private-command.log
+          if [ "$status" != 0 ]; then
+            echo "Private rebuild failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - name: Preserve legacy default portraits
+        if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
+        run: |
+          mkdir -p dist/avatars
+          if [ "$MEKI_LEGACY_SITE" = 1 ]; then
+            gh release download site -p site.tar.gz --dir .private
+            mkdir -p .private/legacy-site
+            tar -xzf .private/site.tar.gz -C .private/legacy-site ./avatars
+            cp -a .private/legacy-site/avatars/. dist/avatars/
+          fi
+      - name: Stage history portraits
+        if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        run: |
+          mkdir -p .private/history-portraits/dist
+          cp -a dist/.avatars dist/avatars .private/history-portraits/dist/
+      - name: Build private site
+        run: |
+          status=0
+          npm run build > /tmp/private-command.log 2>&1 || status=$?
+          rm -f /tmp/private-command.log
+          if [ "$status" != 0 ]; then
+            echo "Private build failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - name: Check private bundle
+        run: |
+          status=0
+          npm run check:bundle > /tmp/private-command.log 2>&1 || status=$?
+          rm -f /tmp/private-command.log
+          if [ "$status" != 0 ]; then
+            echo "Private bundle check failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - name: Check private public-tree policy
+        run: |
+          status=0
+          npm run check:public > /tmp/private-command.log 2>&1 || status=$?
+          rm -f /tmp/private-command.log
+          if [ "$status" != 0 ]; then
+            echo "Private public-tree check failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - name: Commit snapshot
+        id: snapshot
+        if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/history/ data/guilds/ data/crawl-fallback/ > /tmp/private-git.log 2>&1
+          if git diff --cached --quiet; then
+            echo "Snapshot unchanged"
+          else
+            git commit -m "chore: daily snapshot [skip ci]" >> /tmp/private-git.log 2>&1
+            rm -f /tmp/private-git.log
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push snapshot
+        if: steps.snapshot.outputs.changed == 'true'
+        env:
+          PRIVATE_REPO_WRITE_KEY: ${{ secrets.PRIVATE_REPO_WRITE_KEY }}
+        run: |
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          chmod 600 "$key"
+          printf '%s' "$PRIVATE_REPO_WRITE_KEY" > "$key"
+          status=0
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes"
+          if ! git pull --rebase -X theirs origin main > /tmp/private-push.log 2>&1; then
+            rm -f /tmp/private-push.log
+            echo "Snapshot rebase failed; private output withheld" >&2
+            exit 1
+          fi
+          git push origin main >> /tmp/private-push.log 2>&1 || status=$?
+          rm -f /tmp/private-push.log
+          if [ "$status" != 0 ]; then
+            echo "Snapshot push failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
+      - name: Publish site
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # the site server's age key (/etc/meki-site/age.key) is the only one that opens the member data
+          SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
+        run: |
+          models=(dist/assets/*.bin)
+          test "${#models[@]}" -eq 5
+          for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
+          test -d dist/private
+          sudo apt-get update -q > /dev/null && sudo apt-get install -yq age > /dev/null
+          echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
+          tar -czf site.tar.gz -C dist --exclude=./private .
+          # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
+          tar -tzf site.tar.gz > site-files.txt
+          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 5
+          if grep -Eq '(sea-turtle|manta|whale|shark|angler)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
+          if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
+          tar -czf - -C dist private .build | age -r "$SITE_AGE_RECIPIENT" -o private.tar.gz.age
+          gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
+          gh release upload site site.tar.gz private.tar.gz.age --clobber
+      - name: Publish guild history
+        if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node tools/check-history-portraits.mjs .private/history-portraits/dist > /tmp/private-check.log 2>&1
+          mkdir -p .private/history-archive/data
+          cp -a data/guilds .private/history-archive/data/
+          mkdir -p .private/history-archive/dist
+          cp -a .private/history-portraits/dist/.avatars .private/history-portraits/dist/avatars .private/history-archive/dist/
+          tar -czf history.tar.gz -C "$GITHUB_WORKSPACE/source/.private/history-archive" data/guilds dist
+          tar -tzf history.tar.gz > .private/history-files.txt
+          if grep -Evq '^(data/guilds|dist)/' .private/history-files.txt; then
+            echo "History archive paths are invalid" >&2
+            exit 1
+          fi
+          node tools/check-history-archive.mjs history.tar.gz . .private/history-archive >> /tmp/private-check.log 2>&1
+          rm -f /tmp/private-check.log
+          age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o history.tar.gz.age history.tar.gz
+          # --clobber deletes before it uploads; the next copy keeps one complete archive at every moment
+          cp history.tar.gz.age history-next.tar.gz.age
+          gh release upload site history-next.tar.gz.age --clobber
+          gh release upload site history.tar.gz.age --clobber
+      - name: Fail when the default guild was not crawled
+        if: env.DEFAULT_CRAWL_FAILED == '1'
+        run: |
+          echo "The default guild crawl failed; the site kept its previous snapshot" >&2
+          exit 1
