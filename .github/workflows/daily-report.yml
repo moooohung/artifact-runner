@@ -472,7 +472,7 @@ jobs:
           SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
         run: |
           models=(dist/assets/*.bin)
-          test "${#models[@]}" -eq 5
+          test "${#models[@]}" -eq 6
           for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
           test -d dist/private
           sudo apt-get update -q > /dev/null && sudo apt-get install -yq age > /dev/null
@@ -480,8 +480,8 @@ jobs:
           tar -czf site.tar.gz -C dist --exclude=./private .
           # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
           tar -tzf site.tar.gz > site-files.txt
-          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 5
-          if grep -Eq '(sea-turtle|manta|whale|shark|angler)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
+          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 6
+          if grep -Eq '(sea-turtle|manta|whale|shark|angler|campfire)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
           if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
           tar -czf - -C dist private .build | age -r "$SITE_AGE_RECIPIENT" -o private.tar.gz.age
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
