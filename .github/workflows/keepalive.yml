@@ -19,12 +19,17 @@ jobs:
   keepalive:
     runs-on: ubuntu-latest
     steps:
-      - name: Re-enable scheduled workflows
+      # only workflows GitHub disabled for inactivity; one disabled on purpose (a rollback) stays disabled
+      - name: Re-enable workflows GitHub disabled for inactivity
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           for workflow in daily-report.yml resolve-guild.yml keepalive.yml; do
-            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$workflow/enable"
+            state=$(gh api "repos/${{ github.repository }}/actions/workflows/$workflow" --jq .state)
+            if [ "$state" = disabled_inactivity ]; then
+              gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$workflow/enable"
+              echo "Re-enabled $workflow"
+            fi
           done
       - uses: actions/checkout@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       - name: Record repository activity
