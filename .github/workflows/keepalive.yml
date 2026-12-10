@@ -2,19 +2,30 @@ name: Keep schedules active
 
 on:
   schedule:
-    - cron: "0 0 1 * *"
+    - cron: "0 0 1,15 * *"
+  workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
 
 concurrency:
   group: keepalive
   cancel-in-progress: false
 
+# GitHub does not define which activity resets the 60-day schedule timer of a public repository, so this does both
+# widely used resets: re-enabling every workflow through the API and pushing an empty commit.
 jobs:
-  commit:
+  keepalive:
     runs-on: ubuntu-latest
     steps:
+      - name: Re-enable scheduled workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for workflow in daily-report.yml resolve-guild.yml keepalive.yml; do
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$workflow/enable"
+          done
       - uses: actions/checkout@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       - name: Record repository activity
         run: |

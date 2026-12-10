@@ -18,7 +18,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   GH_REPO: moooohung/artifact-runner
@@ -182,6 +182,8 @@ jobs:
   report:
     environment: snapshot-push
     needs: probe
+    permissions:
+      contents: write
     # a failed probe job must not lose the trigger: crawl as if the plan said so (the crawl itself still fails open)
     if: >-
       always() && needs.probe.result != 'cancelled' &&
@@ -232,7 +234,15 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: source/package-lock.json
-      - run: npm ci
+      - name: Install private dependencies
+        run: |
+          status=0
+          npm ci > /tmp/private-command.log 2>&1 || status=$?
+          rm -f /tmp/private-command.log
+          if [ "$status" != 0 ]; then
+            echo "Dependency install failed with exit code $status; output withheld" >&2
+            exit "$status"
+          fi
       - name: Download avatar library
         env:
           GH_TOKEN: ${{ github.token }}
@@ -411,18 +421,25 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/history/ data/guilds/ data/crawl-fallback/ > /tmp/private-git.log 2>&1
           if git diff --cached --quiet; then
-            echo "Snapshot unchanged"
-          else
-            git commit -m "chore: daily snapshot [skip ci]" >> /tmp/private-git.log 2>&1
             rm -f /tmp/private-git.log
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
+            echo "Snapshot unchanged"
             echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            status=0
+            git commit -m "chore: daily snapshot [skip ci]" >> /tmp/private-git.log 2>&1 || status=$?
+            rm -f /tmp/private-git.log
+            if [ "$status" != 0 ]; then
+              echo "Snapshot commit failed with exit code $status; output withheld" >&2
+              exit "$status"
+            fi
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Push snapshot
         if: steps.snapshot.outputs.changed == 'true'
         env:
           PRIVATE_REPO_WRITE_KEY: ${{ secrets.PRIVATE_REPO_WRITE_KEY }}
+          # a rehearsal repository sets SNAPSHOT_BRANCH so its snapshots never land on the live private main
+          SNAPSHOT_BRANCH: ${{ vars.SNAPSHOT_BRANCH || 'main' }}
         run: |
           key=$(mktemp)
           trap 'rm -f "$key"' EXIT
@@ -430,12 +447,16 @@ jobs:
           printf '%s' "$PRIVATE_REPO_WRITE_KEY" > "$key"
           status=0
           export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes"
-          if ! git pull --rebase -X theirs origin main > /tmp/private-push.log 2>&1; then
-            rm -f /tmp/private-push.log
-            echo "Snapshot rebase failed; private output withheld" >&2
-            exit 1
+          if [ "$SNAPSHOT_BRANCH" = main ]; then
+            if ! git pull --rebase -X theirs origin main > /tmp/private-push.log 2>&1; then
+              rm -f /tmp/private-push.log
+              echo "Snapshot rebase failed; private output withheld" >&2
+              exit 1
+            fi
+            git push origin main >> /tmp/private-push.log 2>&1 || status=$?
+          else
+            git push --force origin "HEAD:refs/heads/$SNAPSHOT_BRANCH" > /tmp/private-push.log 2>&1 || status=$?
           fi
-          git push origin main >> /tmp/private-push.log 2>&1 || status=$?
           rm -f /tmp/private-push.log
           if [ "$status" != 0 ]; then
             echo "Snapshot push failed with exit code $status; output withheld" >&2
