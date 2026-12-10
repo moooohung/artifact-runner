@@ -448,7 +448,8 @@ jobs:
           known=$(mktemp)
           trap 'rm -f "$key" "$known"' EXIT
           chmod 600 "$key"
-          printf '%s' "$PRIVATE_REPO_WRITE_KEY" > "$key"
+          # OpenSSH rejects a key without its final newline or with CR line ends; the stored secret may have either
+          printf '%s\n' "$PRIVATE_REPO_WRITE_KEY" | tr -d '\r' > "$key"
           # actions/checkout deletes its own known_hosts after checkout; trust GitHub's published host keys
           gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$known"
           test -s "$known"
