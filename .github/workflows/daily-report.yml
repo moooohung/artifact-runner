@@ -259,7 +259,6 @@ jobs:
           MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
         run: |
           test -n "$MEKI_PRIVATE_KEY"
-          test -n "${MEKI_SUB_MASTERS//[[:space:],]/}"
       - name: Reach the data source through Cloudflare WARP
         if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
         timeout-minutes: 10
