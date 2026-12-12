@@ -44,7 +44,6 @@ jobs:
       SITE_ORIGIN: ${{ secrets.SITE_ORIGIN }}
     outputs:
       daily: ${{ steps.pick.outputs.daily }}
-      one_guild: ${{ steps.pick.outputs.one_guild }}
       needed: ${{ steps.plan.outputs.needed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,15 +56,10 @@ jobs:
       - id: pick
         run: |
           # scheduled runs skip the world probe: the crawler picks the guild itself and sends no request when none is due
-          if [ "${{ github.event_name }}" = schedule ] || [ "${{ inputs.one_guild }}" = true ]; then
-            echo "daily=false" >> "$GITHUB_OUTPUT"
-            echo "one_guild=true" >> "$GITHUB_OUTPUT"
-          elif [ "${{ inputs.daily }}" = true ]; then
+          if [ "${{ github.event_name }}" != schedule ] && [ "${{ inputs.one_guild }}" != true ] && [ "${{ inputs.daily }}" = true ]; then
             echo "daily=true" >> "$GITHUB_OUTPUT"
-            echo "one_guild=false" >> "$GITHUB_OUTPUT"
           else
             echo "daily=false" >> "$GITHUB_OUTPUT"
-            echo "one_guild=false" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.pick.outputs.daily == 'true'
         name: Mask configured hosts
@@ -177,7 +171,8 @@ jobs:
       - if: steps.pick.outputs.daily == 'true'
         id: plan
         name: Probe world timestamps
-        timeout-minutes: 10
+        # the crawler spends at most 60 minutes probing at the source host's pace; the rest is the release build
+        timeout-minutes: 75
         run: |
           # the registry step clears MEKI_GUILDS_FILE when the registry is not deployed; a step env would override that
           export MEKI_GUILDS_FILE="${MEKI_GUILDS_FILE-.private/guilds.json}"
@@ -237,7 +232,7 @@ jobs:
         with:
           workspaces: source
       - name: Set up Chrome and Xvfb
-        if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         run: |
           CHROMIUM_REVISION=1255
           CHROMIUM_URL="https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip"
@@ -295,7 +290,7 @@ jobs:
         run: |
           test -n "$MEKI_PRIVATE_KEY"
       - name: Reach the data source through Cloudflare WARP
-        if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         timeout-minutes: 10
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
@@ -373,9 +368,14 @@ jobs:
           else
             echo "No stored history; starting empty"
           fi
+          # saved after every crawl attempt, so it is at least as new as the copy inside the history archive
+          if printf '%s\n' "$assets" | grep -Fxq 'crawl-attempts.json.age'; then
+            gh release download site -p crawl-attempts.json.age --dir .private
+            age -d -i "$identity" -o data/guilds/crawl-attempts.json .private/crawl-attempts.json.age
+          fi
           rm -f "$identity"
           trap - EXIT
-      - if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+      - if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         id: crawl
         name: Crawl with Chrome
         # the crawler stops one guild after 205 minutes at the source host's pace; the rest is the release build
@@ -383,7 +383,8 @@ jobs:
         env:
           MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
           CRAWL_PAGE_DUMP: /tmp/crawl-pages
-          ONE_GUILD: ${{ needs.probe.outputs.one_guild }}
+          # decided from the trigger, not the probe job, so a failed probe job never turns a scheduled run into a full crawl
+          ONE_GUILD: ${{ github.event_name == 'schedule' || inputs.one_guild }}
         run: |
           # exit 3: the guild this run had to crawl kept its previous snapshot; publish the rest (and the attempt record), then fail in the last step
           set -o pipefail
@@ -412,8 +413,18 @@ jobs:
           name: crawl-log
           path: source/crawl-log.age
           retention-days: 3
+      # a crash, a timeout or a later failed step would otherwise lose the attempt and pick the same guild again
+      - name: Save the crawl attempt record
+        if: always() && steps.crawl.outcome != 'skipped' && (github.event_name == 'schedule' || inputs.one_guild)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f data/guilds/crawl-attempts.json ]; then exit 0; fi
+          age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-attempts.json.age data/guilds/crawl-attempts.json
+          gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
+          gh release upload site crawl-attempts.json.age --clobber
       - name: Rebuild from snapshot
-        if: needs.probe.outputs.daily != 'true' && needs.probe.outputs.one_guild != 'true' && !inputs.crawl && needs.probe.result != 'failure'
+        if: needs.probe.outputs.daily != 'true' && github.event_name != 'schedule' && !inputs.one_guild && !inputs.crawl && needs.probe.result != 'failure'
         run: |
           status=0
           cargo run --release -- analyze > /tmp/private-command.log 2>&1 || status=$?
@@ -423,7 +434,7 @@ jobs:
             exit "$status"
           fi
       - name: Preserve legacy default portraits
-        if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
           MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
@@ -436,7 +447,7 @@ jobs:
             cp -a .private/legacy-site/avatars/. dist/avatars/
           fi
       - name: Stage history portraits
-        if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         run: |
           mkdir -p .private/history-portraits/dist
           cp -a dist/.avatars dist/avatars .private/history-portraits/dist/
@@ -469,7 +480,7 @@ jobs:
           fi
       - name: Commit snapshot
         id: snapshot
-        if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -551,7 +562,7 @@ jobs:
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
           gh release upload site site.tar.gz private.tar.gz.age --clobber
       - name: Publish guild history
-        if: needs.probe.outputs.daily == 'true' || needs.probe.outputs.one_guild == 'true' || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
