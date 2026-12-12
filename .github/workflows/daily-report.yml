@@ -373,6 +373,10 @@ jobs:
           # exit 3: the default guild kept yesterday's snapshot; publish the rest, then fail in the last step
           status=0
           cargo run --release -- all > /tmp/private-command.log 2>&1 || status=$?
+          if [ "$status" != 0 ]; then
+            # the log names members and this repository is public: only the encrypted copy leaves the runner
+            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-log.age /tmp/private-command.log
+          fi
           rm -f /tmp/private-command.log
           if [ "$status" = 3 ]; then
             echo "DEFAULT_CRAWL_FAILED=1" >> "$GITHUB_ENV"
@@ -380,6 +384,13 @@ jobs:
             echo "Private crawl failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
+      - if: always() && steps.crawl.outcome != 'skipped' && hashFiles('source/crawl-log.age') != ''
+        name: Upload encrypted crawl log
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crawl-log
+          path: source/crawl-log.age
+          retention-days: 3
       - name: Rebuild from snapshot
         if: needs.probe.outputs.daily != 'true' && !inputs.crawl && needs.probe.result != 'failure'
         run: |
