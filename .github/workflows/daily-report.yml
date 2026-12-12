@@ -416,6 +416,8 @@ jobs:
       # a crash, a timeout or a later failed step would otherwise lose the attempt and pick the same guild again
       - name: Save the crawl attempt record
         if: always() && steps.crawl.outcome != 'skipped' && (github.event_name == 'schedule' || inputs.one_guild)
+        # a failed upload must not stop a good crawl from being published; the history archive still carries the record
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
