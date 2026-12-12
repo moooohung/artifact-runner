@@ -100,6 +100,7 @@ jobs:
           CRAWL_PROXY_TARGET: ${{ secrets.CRAWL_PROXY_TARGET }}
         run: |
           # the source refuses most pages to shared VPN exits; this SSH account may only forward to a proxy that allows the source host alone
+          echo "::add-mask::${CRAWL_PROXY_TARGET#*@}"
           install -d -m 700 ~/.ssh
           printf '%s\n' "$CRAWL_PROXY_SSH_KEY" | tr -d '\r' > ~/.ssh/crawl_proxy
           chmod 600 ~/.ssh/crawl_proxy
@@ -293,6 +294,7 @@ jobs:
           CRAWL_PROXY_TARGET: ${{ secrets.CRAWL_PROXY_TARGET }}
         run: |
           # the source refuses most pages to shared VPN exits; this SSH account may only forward to a proxy that allows the source host alone
+          echo "::add-mask::${CRAWL_PROXY_TARGET#*@}"
           install -d -m 700 ~/.ssh
           printf '%s\n' "$CRAWL_PROXY_SSH_KEY" | tr -d '\r' > ~/.ssh/crawl_proxy
           chmod 600 ~/.ssh/crawl_proxy
