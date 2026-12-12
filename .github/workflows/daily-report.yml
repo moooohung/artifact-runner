@@ -369,15 +369,17 @@ jobs:
         timeout-minutes: 20
         env:
           MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
+          CRAWL_PAGE_DUMP: /tmp/crawl-pages
         run: |
           # exit 3: the default guild kept yesterday's snapshot; publish the rest, then fail in the last step
           status=0
+          mkdir -p "$CRAWL_PAGE_DUMP"
           cargo run --release -- all > /tmp/private-command.log 2>&1 || status=$?
           if [ "$status" != 0 ]; then
-            # the log names members and this repository is public: only the encrypted copy leaves the runner
-            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-log.age /tmp/private-command.log
+            # the log and the fetched pages name members and this repository is public: only the encrypted copy leaves the runner
+            tar -czf - -C /tmp private-command.log crawl-pages | age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-log.age
           fi
-          rm -f /tmp/private-command.log
+          rm -rf /tmp/private-command.log "$CRAWL_PAGE_DUMP"
           if [ "$status" = 3 ]; then
             echo "DEFAULT_CRAWL_FAILED=1" >> "$GITHUB_ENV"
           elif [ "$status" != 0 ]; then
