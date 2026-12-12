@@ -372,6 +372,7 @@ jobs:
           CRAWL_PAGE_DUMP: /tmp/crawl-pages
         run: |
           # exit 3: the default guild kept yesterday's snapshot; publish the rest, then fail in the last step
+          set -o pipefail
           status=0
           mkdir -p "$CRAWL_PAGE_DUMP"
           cargo run --release -- all > /tmp/private-command.log 2>&1 || status=$?
