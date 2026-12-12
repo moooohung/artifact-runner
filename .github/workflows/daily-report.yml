@@ -2,10 +2,7 @@ name: Daily report
 
 on:
   schedule:
-    - cron: '7 20 * * *'
-    - cron: '7 2 * * *'
-    - cron: '7 8 * * *'
-    - cron: '7 14 * * *'
+    - cron: '0 23 * * *'
   workflow_dispatch:
     inputs:
       crawl:
@@ -70,7 +67,20 @@ jobs:
       - if: steps.pick.outputs.daily == 'true'
         name: Set up Chrome for source probes
         run: |
-          google-chrome --version
+          CHROMIUM_REVISION=1255
+          CHROMIUM_URL="https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip"
+          CHROMIUM_DIR="/opt/chromium-${CHROMIUM_REVISION}"
+          sudo mkdir -p "$CHROMIUM_DIR"
+          curl -fsSL "$CHROMIUM_URL" -o "/tmp/chromium-${CHROMIUM_REVISION}.zip"
+          sudo unzip -q "/tmp/chromium-${CHROMIUM_REVISION}.zip" -d "$CHROMIUM_DIR"
+          rm -f "/tmp/chromium-${CHROMIUM_REVISION}.zip"
+          CHROME_BIN="${CHROMIUM_DIR}/chrome-linux64/chrome"
+          test -f "$CHROME_BIN"
+          sudo chmod +x "$CHROME_BIN"
+          chrome_version=$("$CHROME_BIN" --version)
+          test -n "$chrome_version"
+          echo "$chrome_version"
+          echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
           if ! command -v Xvfb >/dev/null || ! command -v xdpyinfo >/dev/null; then
             sudo apt-get update -q && sudo apt-get install -yq xvfb x11-utils
           fi
@@ -155,7 +165,7 @@ jobs:
       - if: steps.pick.outputs.daily == 'true'
         id: plan
         name: Probe world timestamps
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           # the registry step clears MEKI_GUILDS_FILE when the registry is not deployed; a step env would override that
           export MEKI_GUILDS_FILE="${MEKI_GUILDS_FILE-.private/guilds.json}"
@@ -217,7 +227,20 @@ jobs:
       - name: Set up Chrome and Xvfb
         if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
         run: |
-          google-chrome --version
+          CHROMIUM_REVISION=1255
+          CHROMIUM_URL="https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip"
+          CHROMIUM_DIR="/opt/chromium-${CHROMIUM_REVISION}"
+          sudo mkdir -p "$CHROMIUM_DIR"
+          curl -fsSL "$CHROMIUM_URL" -o "/tmp/chromium-${CHROMIUM_REVISION}.zip"
+          sudo unzip -q "/tmp/chromium-${CHROMIUM_REVISION}.zip" -d "$CHROMIUM_DIR"
+          rm -f "/tmp/chromium-${CHROMIUM_REVISION}.zip"
+          CHROME_BIN="${CHROMIUM_DIR}/chrome-linux64/chrome"
+          test -f "$CHROME_BIN"
+          sudo chmod +x "$CHROME_BIN"
+          chrome_version=$("$CHROME_BIN" --version)
+          test -n "$chrome_version"
+          echo "$chrome_version"
+          echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
           if ! command -v Xvfb >/dev/null || ! command -v xdpyinfo >/dev/null; then
             sudo apt-get update -q && sudo apt-get install -yq xvfb x11-utils
           fi
@@ -343,7 +366,7 @@ jobs:
       - if: needs.probe.outputs.daily == 'true' || inputs.crawl || needs.probe.result == 'failure'
         id: crawl
         name: Crawl with Chrome
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
         run: |
