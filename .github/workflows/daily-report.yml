@@ -408,7 +408,9 @@ jobs:
           rm -rf /tmp/private-command.log "$CRAWL_PAGE_DUMP"
           if [ "$status" = 3 ]; then
             echo "DEFAULT_CRAWL_FAILED=1" >> "$GITHUB_ENV"
-          elif [ "$status" != 0 ] && [ "$status" != 4 ]; then
+          elif [ "$status" = 4 ]; then
+            echo "CRAWL_PROGRESS_SAVED=1" >> "$GITHUB_ENV"
+          elif [ "$status" != 0 ]; then
             echo "Private crawl failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
@@ -432,12 +434,10 @@ jobs:
             age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-attempts.json.age data/guilds/crawl-attempts.json
             gh release upload site crawl-attempts.json.age --clobber
           fi
-          if [ -f data/guilds/crawl-progress.json ]; then
+          # only new progress is saved this early; a record a finished guild dropped waits until its snapshot is in the history archive
+          if [ "$CRAWL_PROGRESS_SAVED" = 1 ] && [ -f data/guilds/crawl-progress.json ]; then
             age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-progress.json.age data/guilds/crawl-progress.json
             gh release upload site crawl-progress.json.age --clobber
-          elif gh release view site --json assets --jq '.assets[].name' | grep -Fxq 'crawl-progress.json.age'; then
-            # the guild finished: a leftover copy would make the next run resume a crawl that is already saved
-            gh release delete-asset site crawl-progress.json.age --yes
           fi
       - name: Rebuild from snapshot
         if: needs.probe.outputs.daily != 'true' && github.event_name != 'schedule' && !inputs.one_guild && !inputs.crawl && needs.probe.result != 'failure'
@@ -600,6 +600,20 @@ jobs:
           cp history.tar.gz.age history-next.tar.gz.age
           gh release upload site history-next.tar.gz.age --clobber
           gh release upload site history.tar.gz.age --clobber
+      # after the history archive holds the finished guild's snapshot, so a failed build or upload never drops progress that is not saved elsewhere
+      - name: Sync the crawl progress record
+        if: (github.event_name == 'schedule' || inputs.one_guild) && steps.crawl.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f data/guilds/crawl-progress.json ]; then
+            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-progress.json.age data/guilds/crawl-progress.json
+            gh release upload site crawl-progress.json.age --clobber
+          elif gh release view site --json assets --jq '.assets[].name' | grep -Fxq 'crawl-progress.json.age'; then
+            # every guild in progress finished: a leftover copy would make the next run resume a crawl that is already saved
+            gh release delete-asset site crawl-progress.json.age --yes
+          fi
       - name: Fail when a guild this run had to crawl was not crawled
         if: env.DEFAULT_CRAWL_FAILED == '1'
         run: |
