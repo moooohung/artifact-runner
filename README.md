@@ -12,7 +12,6 @@ Required Actions secrets:
 - `PRIVATE_REPO_WRITE_KEY` in the `snapshot-push` environment
 - `MEKI_ACTIONS_AGE_IDENTITY`
 - `MEKI_PRIVATE_KEY`
-- `MEKI_SUB_MASTERS`
 - `SOURCE_BASE_URL`
 - `SOURCE_REGISTRY_URL`
 - `SITE_ORIGIN`

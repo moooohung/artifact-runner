@@ -214,7 +214,6 @@ jobs:
       SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
       SITE_ORIGIN: ${{ secrets.SITE_ORIGIN }}
       MEKI_PRIVATE_KEY: ${{ secrets.MEKI_PRIVATE_KEY }}
-      MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
       MEKI_GUILDS_FILE: .private/guilds.json
       MEKI_ACTIONS_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
     steps:
@@ -285,8 +284,6 @@ jobs:
             echo "avatar-library release is absent; keeping portraits"
           fi
       - name: Require member access key
-        env:
-          MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
         run: |
           test -n "$MEKI_PRIVATE_KEY"
       - name: Reach the data source through Cloudflare WARP
@@ -386,7 +383,6 @@ jobs:
         # the crawler stops one guild after 205 minutes at the source host's pace; the rest is the release build
         timeout-minutes: 240
         env:
-          MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
           CRAWL_PAGE_DUMP: /tmp/crawl-pages
           # decided from the trigger, not the probe job, so a failed probe job never turns a scheduled run into a full crawl
           ONE_GUILD: ${{ github.event_name == 'schedule' || inputs.one_guild }}
@@ -453,7 +449,6 @@ jobs:
         if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-          MEKI_SUB_MASTERS: ${{ secrets.MEKI_SUB_MASTERS }}
         run: |
           mkdir -p dist/avatars
           if [ "$MEKI_LEGACY_SITE" = 1 ]; then
