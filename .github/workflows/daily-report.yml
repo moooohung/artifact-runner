@@ -373,6 +373,11 @@ jobs:
             gh release download site -p crawl-attempts.json.age --dir .private
             age -d -i "$identity" -o data/guilds/crawl-attempts.json .private/crawl-attempts.json.age
           fi
+          rm -f data/guilds/crawl-progress.json
+          if printf '%s\n' "$assets" | grep -Fxq 'crawl-progress.json.age'; then
+            gh release download site -p crawl-progress.json.age --dir .private
+            age -d -i "$identity" -o data/guilds/crawl-progress.json .private/crawl-progress.json.age
+          fi
           rm -f "$identity"
           trap - EXIT
       - if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
@@ -387,6 +392,7 @@ jobs:
           ONE_GUILD: ${{ github.event_name == 'schedule' || inputs.one_guild }}
         run: |
           # exit 3: the guild this run had to crawl kept its previous snapshot; publish the rest (and the attempt record), then fail in the last step
+          # exit 4: the source host gated the crawl; the fetched members are kept in the progress record and the next run continues
           set -o pipefail
           status=0
           mkdir -p "$CRAWL_PAGE_DUMP"
@@ -394,7 +400,7 @@ jobs:
           if [ "$ONE_GUILD" = true ]; then args+=(--one-guild); fi
           cargo run --release -- "${args[@]}" > /tmp/private-command.log 2>&1 || status=$?
           # registry indices only: the log itself names members
-          grep -E '^CRAWL_(PICKED_GUILD|SKIPPED_GUILDS|NONE_REASON)=' /tmp/private-command.log || true
+          grep -E '^CRAWL_(PICKED_GUILD|SKIPPED_GUILDS|NONE_REASON|PROGRESS)=' /tmp/private-command.log || true
           if [ "$status" != 0 ]; then
             # the log and the fetched pages name members and this repository is public: only the encrypted copy leaves the runner
             tar -czf - -C /tmp private-command.log crawl-pages | age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-log.age
@@ -402,6 +408,8 @@ jobs:
           rm -rf /tmp/private-command.log "$CRAWL_PAGE_DUMP"
           if [ "$status" = 3 ]; then
             echo "DEFAULT_CRAWL_FAILED=1" >> "$GITHUB_ENV"
+          elif [ "$status" = 4 ]; then
+            echo "CRAWL_PROGRESS_SAVED=1" >> "$GITHUB_ENV"
           elif [ "$status" != 0 ]; then
             echo "Private crawl failed with exit code $status; output withheld" >&2
             exit "$status"
@@ -413,18 +421,24 @@ jobs:
           name: crawl-log
           path: source/crawl-log.age
           retention-days: 3
-      # a crash, a timeout or a later failed step would otherwise lose the attempt and pick the same guild again
-      - name: Save the crawl attempt record
+      # a crash, a timeout or a later failed step would otherwise lose the attempt (picking the same guild again) or the members a gated crawl already fetched
+      - name: Save the crawl attempt and progress records
         if: always() && steps.crawl.outcome != 'skipped' && (github.event_name == 'schedule' || inputs.one_guild)
         # a failed upload must not stop a good crawl from being published; the history archive still carries the record
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ ! -f data/guilds/crawl-attempts.json ]; then exit 0; fi
-          age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-attempts.json.age data/guilds/crawl-attempts.json
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
-          gh release upload site crawl-attempts.json.age --clobber
+          if [ -f data/guilds/crawl-attempts.json ]; then
+            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-attempts.json.age data/guilds/crawl-attempts.json
+            gh release upload site crawl-attempts.json.age --clobber
+          fi
+          # only new progress is saved this early; a record a finished guild dropped waits until its snapshot is in the history archive
+          if [ "$CRAWL_PROGRESS_SAVED" = 1 ] && [ -f data/guilds/crawl-progress.json ]; then
+            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-progress.json.age data/guilds/crawl-progress.json
+            gh release upload site crawl-progress.json.age --clobber
+          fi
       - name: Rebuild from snapshot
         if: needs.probe.outputs.daily != 'true' && github.event_name != 'schedule' && !inputs.one_guild && !inputs.crawl && needs.probe.result != 'failure'
         run: |
@@ -586,6 +600,20 @@ jobs:
           cp history.tar.gz.age history-next.tar.gz.age
           gh release upload site history-next.tar.gz.age --clobber
           gh release upload site history.tar.gz.age --clobber
+      # after the history archive holds the finished guild's snapshot, so a failed build or upload never drops progress that is not saved elsewhere
+      - name: Sync the crawl progress record
+        if: (github.event_name == 'schedule' || inputs.one_guild) && steps.crawl.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f data/guilds/crawl-progress.json ]; then
+            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-progress.json.age data/guilds/crawl-progress.json
+            gh release upload site crawl-progress.json.age --clobber
+          elif gh release view site --json assets --jq '.assets[].name' | grep -Fxq 'crawl-progress.json.age'; then
+            # every guild in progress finished: a leftover copy would make the next run resume a crawl that is already saved
+            gh release delete-asset site crawl-progress.json.age --yes
+          fi
       - name: Fail when a guild this run had to crawl was not crawled
         if: env.DEFAULT_CRAWL_FAILED == '1'
         run: |
