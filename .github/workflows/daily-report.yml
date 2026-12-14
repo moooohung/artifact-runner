@@ -166,8 +166,6 @@ jobs:
         name: Probe world timestamps
         # the crawler spends at most 60 minutes probing at the source host's pace; the rest is the release build
         timeout-minutes: 75
-        env:
-          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
         run: |
           # the registry step clears REGISTRY_FILE when the registry is not deployed; a step env would override that
           export REGISTRY_FILE="${REGISTRY_FILE-.private/guilds.json}"
@@ -177,22 +175,19 @@ jobs:
           set -e
           rm -f /tmp/private-command.log
           if [ "$status" = 10 ]; then
-            mkdir -p .private
-            bash tools/age-file.sh seal data/crawl-plan.json .private/plan.age
             echo "needed=true" >> "$GITHUB_OUTPUT"
           elif [ "$status" = 0 ]; then
-            mkdir -p .private
-            bash tools/age-file.sh seal data/crawl-plan.json .private/plan.age
             echo "needed=false" >> "$GITHUB_OUTPUT"
           else
             echo "Private probe failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
+          bash tools/age-file.sh seal data/crawl-plan.json plan.age
       - if: steps.pick.outputs.daily == 'true' && steps.plan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plan
-          path: source/.private/plan.age
+          path: source/plan.age
           if-no-files-found: error
           retention-days: 1
   report:
@@ -375,6 +370,13 @@ jobs:
             gh release download site -p crawl-progress.json.age --dir .private
             bash tools/age-file.sh open .private/crawl-progress.json.age data/guilds/crawl-progress.json
           fi
+          # the game collector's newest pass; the app overlays it on each guild's crawled roster
+          if printf '%s\n' "$assets" | grep -Fxq 'game.csv.gz.age'; then
+            gh release download site -p game.csv.gz.age --dir .private
+            bash tools/age-file.sh open .private/game.csv.gz.age .private/game.csv.gz
+            gunzip -f .private/game.csv.gz
+            echo "GAME_SNAPSHOT=$PWD/.private/game.csv" >> "$GITHUB_ENV"
+          fi
       - if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         id: crawl
         name: Crawl with Chrome
@@ -549,7 +551,6 @@ jobs:
           test "${#models[@]}" -eq 6
           for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
           test -d dist/private
-          sudo apt-get update -q > /dev/null && sudo apt-get install -yq age > /dev/null
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
           tar -czf part-1.tar.gz -C dist --exclude=./private .
           # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
@@ -557,9 +558,11 @@ jobs:
           test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 6
           if grep -Eq '(sea-turtle|manta|whale|shark|angler|campfire)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
           if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
-          age -r "$SITE_AGE_RECIPIENT" -o part-1.tar.gz.age part-1.tar.gz
+          RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-1.tar.gz part-1.tar.gz.age
           rm -f part-1.tar.gz
-          tar -czf - -C dist private .build | age -r "$SITE_AGE_RECIPIENT" -o part-2.tar.gz.age
+          tar -czf part-2.tar.gz -C dist private .build
+          RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-2.tar.gz part-2.tar.gz.age
+          rm -f part-2.tar.gz
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
           gh release upload site part-1.tar.gz.age part-2.tar.gz.age --clobber
       - name: Publish guild history
