@@ -24,6 +24,7 @@ permissions:
 
 env:
   GH_REPO: moooohung/artifact-runner
+  RUNNER_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
 
 concurrency:
   # One run at a time: a cron, a poller dispatch and a manual run never crawl or publish in parallel. GitHub keeps one
@@ -48,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: moooohung/tidepool
+          repository: ${{ secrets.APP_REPO }}
           ref: main
           path: source
           ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
@@ -117,21 +118,17 @@ jobs:
       - if: steps.pick.outputs.daily == 'true'
         name: Download enabled guild registry
         env:
-          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
           SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
         run: |
-          test -n "$MEKI_ACTIONS_AGE_IDENTITY"
+          test -n "$RUNNER_AGE_IDENTITY"
           test -n "$SOURCE_REGISTRY_URL"
           mkdir -p .private
           status=$(curl -sS --max-time 30 -o .private/guilds.json.age -w '%{http_code}' "$SOURCE_REGISTRY_URL")
           if [ "$status" = 404 ] && [ "$(cat .private/guilds.json.age)" = "404 Not Found" ]; then
-            echo 'MEKI_GUILDS_FILE=' >> "$GITHUB_ENV"
+            echo 'REGISTRY_FILE=' >> "$GITHUB_ENV"
           elif [ "$status" = 200 ]; then
-            identity=$(mktemp)
-            trap 'rm -f "$identity"' EXIT
-            chmod 600 "$identity"
-            printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
-            age -d -i "$identity" -o .private/guilds.json .private/guilds.json.age
+            bash tools/age-file.sh open .private/guilds.json.age .private/guilds.json
           else
             echo "Registry download failed with HTTP $status" >&2
             exit 1
@@ -144,7 +141,7 @@ jobs:
         name: Download stored guild history for comparison
         env:
           GH_TOKEN: ${{ github.token }}
-          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
         run: |
           assets=$(gh api "repos/${{ github.repository }}/releases/tags/site" --jq '.assets[].name')
           history=""
@@ -153,11 +150,7 @@ jobs:
           done
           if [ -n "$history" ]; then
             gh release download site -p "$history" --dir .private
-            identity=$(mktemp)
-            trap 'rm -f "$identity"' EXIT
-            chmod 600 "$identity"
-            printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
-            age -d -i "$identity" -o .private/history.tar.gz ".private/$history"
+            bash tools/age-file.sh open ".private/$history" .private/history.tar.gz
             tar -tzf .private/history.tar.gz > .private/history-files.txt
             if grep -Evq '^(data/guilds|dist)/' .private/history-files.txt; then
               echo "History archive paths are invalid" >&2
@@ -173,27 +166,33 @@ jobs:
         name: Probe world timestamps
         # the crawler spends at most 60 minutes probing at the source host's pace; the rest is the release build
         timeout-minutes: 75
+        env:
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
         run: |
-          # the registry step clears MEKI_GUILDS_FILE when the registry is not deployed; a step env would override that
-          export MEKI_GUILDS_FILE="${MEKI_GUILDS_FILE-.private/guilds.json}"
+          # the registry step clears REGISTRY_FILE when the registry is not deployed; a step env would override that
+          export REGISTRY_FILE="${REGISTRY_FILE-.private/guilds.json}"
           set +e
           cargo run --release -- probe-worlds > /tmp/private-command.log 2>&1
           status=$?
           set -e
           rm -f /tmp/private-command.log
           if [ "$status" = 10 ]; then
+            mkdir -p .private
+            bash tools/age-file.sh seal data/crawl-plan.json .private/plan.age
             echo "needed=true" >> "$GITHUB_OUTPUT"
           elif [ "$status" = 0 ]; then
+            mkdir -p .private
+            bash tools/age-file.sh seal data/crawl-plan.json .private/plan.age
             echo "needed=false" >> "$GITHUB_OUTPUT"
           else
             echo "Private probe failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
-      - if: always() && steps.pick.outputs.daily == 'true' && steps.plan.outcome != 'skipped'
+      - if: steps.pick.outputs.daily == 'true' && steps.plan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: crawl-plan
-          path: source/data/crawl-plan.json
+          name: plan
+          path: source/.private/plan.age
           if-no-files-found: error
           retention-days: 1
   report:
@@ -213,13 +212,12 @@ jobs:
       SOURCE_BASE_URL: ${{ secrets.SOURCE_BASE_URL }}
       SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
       SITE_ORIGIN: ${{ secrets.SITE_ORIGIN }}
-      MEKI_PRIVATE_KEY: ${{ secrets.MEKI_PRIVATE_KEY }}
-      MEKI_GUILDS_FILE: .private/guilds.json
-      MEKI_ACTIONS_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
+      BUILD_KEY: ${{ secrets.BUILD_KEY }}
+      REGISTRY_FILE: .private/guilds.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: moooohung/tidepool
+          repository: ${{ secrets.APP_REPO }}
           ref: main
           path: source
           ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
@@ -272,20 +270,26 @@ jobs:
             echo "Dependency install failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
+      - name: Install age
+        run: sudo apt-get update -q && sudo apt-get install -yq age > /dev/null
       - name: Download avatar library
         env:
           GH_TOKEN: ${{ github.token }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
         run: |
-          if gh release view avatar-library > /dev/null 2>&1; then
-            mkdir -p .cache/avatar-parts/current
-            gh release download avatar-library --pattern avatar-library.tar.gz --output .cache/avatar-library.tar.gz
-            tar -xzf .cache/avatar-library.tar.gz -C .cache/avatar-parts/current
+          if gh release view bundle > /dev/null 2>&1; then
+            test -n "$RUNNER_AGE_IDENTITY"
+            mkdir -p .cache/lib/current
+            gh release download bundle --pattern bundle.tar.gz.age --output .cache/bundle.tar.gz.age
+            bash tools/age-file.sh open .cache/bundle.tar.gz.age .cache/bundle.tar.gz
+            tar -xzf .cache/bundle.tar.gz -C .cache/lib/current
+            rm -f .cache/bundle.tar.gz.age .cache/bundle.tar.gz
           else
-            echo "avatar-library release is absent; keeping portraits"
+            echo "bundle release is absent; keeping portraits"
           fi
       - name: Require member access key
         run: |
-          test -n "$MEKI_PRIVATE_KEY"
+          test -n "$BUILD_KEY"
       - name: Reach the data source through Cloudflare WARP
         if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         timeout-minutes: 10
@@ -305,34 +309,33 @@ jobs:
         if: needs.probe.outputs.daily == 'true' && needs.probe.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: crawl-plan
-          path: source/data
-      - name: Install age
-        run: sudo apt-get update -q && sudo apt-get install -yq age > /dev/null
+          name: plan
+          path: source/.private
+      - name: Open probe results
+        if: needs.probe.outputs.daily == 'true' && needs.probe.result == 'success'
+        env:
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
+        run: bash tools/age-file.sh open .private/plan.age data/crawl-plan.json
       - name: Download private build inputs
         env:
           GH_TOKEN: ${{ github.token }}
-          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
           SOURCE_REGISTRY_URL: ${{ secrets.SOURCE_REGISTRY_URL }}
         run: |
-          test -n "$MEKI_ACTIONS_AGE_IDENTITY"
+          test -n "$RUNNER_AGE_IDENTITY"
           test -n "$SOURCE_REGISTRY_URL"
           mkdir -p .private data/guilds
           status=$(curl -sS --max-time 30 -o .private/guilds.json.age -w '%{http_code}' "$SOURCE_REGISTRY_URL")
           # the site's own 404 body; any other 404 (a proxy or error page) is not proof the registry is absent
           if [ "$status" = 404 ] && [ "$(cat .private/guilds.json.age)" = "404 Not Found" ]; then
             echo "Registry not deployed; using config.toml only"
-            echo 'MEKI_GUILDS_FILE=' >> "$GITHUB_ENV"
+            echo 'REGISTRY_FILE=' >> "$GITHUB_ENV"
           elif [ "$status" != 200 ]; then
             echo "Registry download failed with HTTP $status" >&2
             exit 1
           fi
-          identity=$(mktemp)
-          chmod 600 "$identity"
-          trap 'rm -f "$identity"' EXIT
-          printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
           if [ "$status" = 200 ]; then
-            age -d -i "$identity" -o "$MEKI_GUILDS_FILE" .private/guilds.json.age
+            bash tools/age-file.sh open .private/guilds.json.age "$REGISTRY_FILE"
           fi
           if gh api "repos/${{ github.repository }}/releases/tags/site" > .private/site-release.json 2> .private/release-error; then
             assets=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".private/site-release.json", "utf8")).assets.map((asset) => asset.name).join("\n"))')
@@ -342,9 +345,6 @@ jobs:
             echo "Release metadata request failed; output withheld" >&2
             exit 1
           fi
-          if printf '%s\n' "$assets" | grep -Fxq 'site.tar.gz'; then
-            echo 'MEKI_LEGACY_SITE=1' >> "$GITHUB_ENV"
-          fi
           # history-next holds the same archive and is uploaded first, so it covers an upload cut off mid-replace
           history=""
           for name in history.tar.gz.age history-next.tar.gz.age; do
@@ -352,7 +352,7 @@ jobs:
           done
           if [ -n "$history" ]; then
             gh release download site -p "$history" --dir .private
-            age -d -i "$identity" -o .private/history.tar.gz ".private/$history"
+            bash tools/age-file.sh open ".private/$history" .private/history.tar.gz
             tar -tzf .private/history.tar.gz > .private/history-files.txt
             if grep -Evq '^(data/guilds|dist)/' .private/history-files.txt; then
               echo "History archive paths are invalid" >&2
@@ -368,15 +368,13 @@ jobs:
           # saved after every crawl attempt, so it is at least as new as the copy inside the history archive
           if printf '%s\n' "$assets" | grep -Fxq 'crawl-attempts.json.age'; then
             gh release download site -p crawl-attempts.json.age --dir .private
-            age -d -i "$identity" -o data/guilds/crawl-attempts.json .private/crawl-attempts.json.age
+            bash tools/age-file.sh open .private/crawl-attempts.json.age data/guilds/crawl-attempts.json
           fi
           rm -f data/guilds/crawl-progress.json
           if printf '%s\n' "$assets" | grep -Fxq 'crawl-progress.json.age'; then
             gh release download site -p crawl-progress.json.age --dir .private
-            age -d -i "$identity" -o data/guilds/crawl-progress.json .private/crawl-progress.json.age
+            bash tools/age-file.sh open .private/crawl-progress.json.age data/guilds/crawl-progress.json
           fi
-          rm -f "$identity"
-          trap - EXIT
       - if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         id: crawl
         name: Crawl with Chrome
@@ -399,7 +397,9 @@ jobs:
           grep -E '^CRAWL_(PICKED_GUILD|SKIPPED_GUILDS|NONE_REASON|PROGRESS)=' /tmp/private-command.log || true
           if [ "$status" != 0 ]; then
             # the log and the fetched pages name members and this repository is public: only the encrypted copy leaves the runner
-            tar -czf - -C /tmp private-command.log crawl-pages | age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-log.age
+            tar -czf /tmp/crawl-log.tar.gz -C /tmp private-command.log crawl-pages
+            bash tools/age-file.sh seal /tmp/crawl-log.tar.gz crawl-log.age
+            rm -f /tmp/crawl-log.tar.gz
           fi
           rm -rf /tmp/private-command.log "$CRAWL_PAGE_DUMP"
           if [ "$status" = 3 ]; then
@@ -427,12 +427,12 @@ jobs:
         run: |
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
           if [ -f data/guilds/crawl-attempts.json ]; then
-            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-attempts.json.age data/guilds/crawl-attempts.json
+            bash tools/age-file.sh seal data/guilds/crawl-attempts.json crawl-attempts.json.age
             gh release upload site crawl-attempts.json.age --clobber
           fi
           # only new progress is saved this early; a record a finished guild dropped waits until its snapshot is in the history archive
           if [ "$CRAWL_PROGRESS_SAVED" = 1 ] && [ -f data/guilds/crawl-progress.json ]; then
-            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-progress.json.age data/guilds/crawl-progress.json
+            bash tools/age-file.sh seal data/guilds/crawl-progress.json crawl-progress.json.age
             gh release upload site crawl-progress.json.age --clobber
           fi
       - name: Rebuild from snapshot
@@ -444,18 +444,6 @@ jobs:
           if [ "$status" != 0 ]; then
             echo "Private rebuild failed with exit code $status; output withheld" >&2
             exit "$status"
-          fi
-      - name: Preserve legacy default portraits
-        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p dist/avatars
-          if [ "$MEKI_LEGACY_SITE" = 1 ]; then
-            gh release download site -p site.tar.gz --dir .private
-            mkdir -p .private/legacy-site
-            tar -xzf .private/site.tar.gz -C .private/legacy-site ./avatars
-            cp -a .private/legacy-site/avatars/. dist/avatars/
           fi
       - name: Stage history portraits
         if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
@@ -554,7 +542,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          # the site server's age key (/etc/meki-site/age.key) is the only one that opens the member data
+          # the site server's age key is the only one that opens the member data
           SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
         run: |
           models=(dist/assets/*.bin)
@@ -563,15 +551,17 @@ jobs:
           test -d dist/private
           sudo apt-get update -q > /dev/null && sudo apt-get install -yq age > /dev/null
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
-          tar -czf site.tar.gz -C dist --exclude=./private .
+          tar -czf part-1.tar.gz -C dist --exclude=./private .
           # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
-          tar -tzf site.tar.gz > site-files.txt
+          tar -tzf part-1.tar.gz > site-files.txt
           test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 6
           if grep -Eq '(sea-turtle|manta|whale|shark|angler|campfire)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
           if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
-          tar -czf - -C dist private .build | age -r "$SITE_AGE_RECIPIENT" -o private.tar.gz.age
+          age -r "$SITE_AGE_RECIPIENT" -o part-1.tar.gz.age part-1.tar.gz
+          rm -f part-1.tar.gz
+          tar -czf - -C dist private .build | age -r "$SITE_AGE_RECIPIENT" -o part-2.tar.gz.age
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
-          gh release upload site site.tar.gz private.tar.gz.age --clobber
+          gh release upload site part-1.tar.gz.age part-2.tar.gz.age --clobber
       - name: Publish guild history
         if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
         env:
@@ -590,7 +580,7 @@ jobs:
           fi
           node tools/check-history-archive.mjs history.tar.gz . .private/history-archive >> /tmp/private-check.log 2>&1
           rm -f /tmp/private-check.log
-          age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o history.tar.gz.age history.tar.gz
+          bash tools/age-file.sh seal history.tar.gz history.tar.gz.age
           # --clobber deletes before it uploads; the next copy keeps one complete archive at every moment
           cp history.tar.gz.age history-next.tar.gz.age
           gh release upload site history-next.tar.gz.age --clobber
@@ -603,7 +593,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -f data/guilds/crawl-progress.json ]; then
-            age -r "$MEKI_ACTIONS_AGE_RECIPIENT" -o crawl-progress.json.age data/guilds/crawl-progress.json
+            bash tools/age-file.sh seal data/guilds/crawl-progress.json crawl-progress.json.age
             gh release upload site crawl-progress.json.age --clobber
           elif gh release view site --json assets --jq '.assets[].name' | grep -Fxq 'crawl-progress.json.age'; then
             # every guild in progress finished: a leftover copy would make the next run resume a crawl that is already saved

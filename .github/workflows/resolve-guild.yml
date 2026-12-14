@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: moooohung/tidepool
+          repository: ${{ secrets.APP_REPO }}
           ref: main
           path: source
           ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
@@ -85,15 +85,17 @@ jobs:
           NAME_CIPHERTEXT: ${{ inputs.name_ciphertext }}
           REQUEST_ID: ${{ inputs.request_id }}
           RESULT_RECIPIENT: ${{ inputs.result_recipient }}
-          MEKI_ACTIONS_AGE_IDENTITY: ${{ secrets.MEKI_ACTIONS_AGE_IDENTITY }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
         run: |
-          identity=$(mktemp)
-          chmod 600 "$identity"
-          trap 'rm -f "$identity"' EXIT
-          printf '%s' "$MEKI_ACTIONS_AGE_IDENTITY" > "$identity"
+          cipher=$(mktemp)
+          plain=$(mktemp)
+          chmod 600 "$cipher" "$plain"
+          trap 'rm -f "$cipher" "$plain" /tmp/private-command.log' EXIT
+          printf '%s' "$NAME_CIPHERTEXT" > "$cipher"
+          bash tools/age-file.sh open "$cipher" "$plain"
           status=0
-          printf '%s' "$NAME_CIPHERTEXT" | age -d -i "$identity" | cargo run --release -- resolve-guild --request-id "$REQUEST_ID" --recipient "$RESULT_RECIPIENT" --output guild-resolution.json.age > /tmp/private-command.log 2>&1 || status=$?
-          rm -f /tmp/private-command.log
+          cargo run --release -- resolve-guild --request-id "$REQUEST_ID" --recipient "$RESULT_RECIPIENT" --output guild-resolution.json.age < "$plain" > /tmp/private-command.log 2>&1 || status=$?
+          rm -f "$cipher" "$plain" /tmp/private-command.log
           if [ "$status" != 0 ]; then
             echo "Private resolver failed with exit code $status; output withheld" >&2
             exit "$status"
