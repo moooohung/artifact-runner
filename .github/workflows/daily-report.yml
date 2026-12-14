@@ -1,9 +1,10 @@
 name: Daily report
 
 on:
-  schedule:
-    # one guild per scheduled run, about an hour each at the source host's pace; runs queue behind each other
-    - cron: '*/30 * * * *'
+  # the source host now gates crawls, so there is no crawl schedule; the game collector sends this
+  # after it replaces game.csv.gz.age, and the run rebuilds the site from stored history plus that file
+  repository_dispatch:
+    types: [game-snapshot]
   workflow_dispatch:
     inputs:
       crawl:
