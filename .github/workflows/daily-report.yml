@@ -549,14 +549,14 @@ jobs:
           SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
         run: |
           models=(dist/assets/*.bin)
-          test "${#models[@]}" -eq 8
+          test "${#models[@]}" -eq 14
           for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
           test -d dist/private
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
           tar -czf part-1.tar.gz -C dist --exclude=./private .
           # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
           tar -tzf part-1.tar.gz > site-files.txt
-          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 8
+          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 14
           if grep -Eq '(sea-turtle|manta|whale|shark|angler|campfire|campfire-flame|barnacles)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
           if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
           RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-1.tar.gz part-1.tar.gz.age
