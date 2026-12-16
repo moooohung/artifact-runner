@@ -26,6 +26,8 @@ permissions:
 env:
   GH_REPO: moooohung/artifact-runner
   RUNNER_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
+  # private step logs name members and this repository is public: they leave the runner sealed, also to the owner's local key
+  PRIVATE_LOG_RECIPIENT: age13jpu56zyar3dt6mj2t99k3nkz8nh2kqj5ww6qka3h4sh4jmlepcqjny428
 
 concurrency:
   # One run at a time: a cron, a poller dispatch and a manual run never crawl or publish in parallel. GitHub keeps one
@@ -174,6 +176,8 @@ jobs:
           cargo run --release -- probe-worlds > /tmp/private-command.log 2>&1
           status=$?
           set -e
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/probe-worlds.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the probe log" >&2
           rm -f /tmp/private-command.log
           if [ "$status" = 10 ]; then
             echo "needed=true" >> "$GITHUB_OUTPUT"
@@ -191,6 +195,14 @@ jobs:
           path: source/plan.age
           if-no-files-found: error
           retention-days: 1
+      - if: always()
+        name: Upload sealed probe log
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: private-logs-probe
+          path: ${{ runner.temp }}/private-logs/
+          if-no-files-found: ignore
+          retention-days: 7
   report:
     environment: snapshot-push
     needs: probe
@@ -257,17 +269,19 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: source/package-lock.json
+      - name: Install age
+        run: sudo apt-get update -q && sudo apt-get install -yq age > /dev/null
       - name: Install private dependencies
         run: |
           status=0
           npm ci > /tmp/private-command.log 2>&1 || status=$?
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/npm-ci.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the dependency log" >&2
           rm -f /tmp/private-command.log
           if [ "$status" != 0 ]; then
             echo "Dependency install failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
-      - name: Install age
-        run: sudo apt-get update -q && sudo apt-get install -yq age > /dev/null
       - name: Download avatar library
         env:
           GH_TOKEN: ${{ github.token }}
@@ -401,9 +415,11 @@ jobs:
           if [ "$status" != 0 ]; then
             # the log and the fetched pages name members and this repository is public: only the encrypted copy leaves the runner
             tar -czf /tmp/crawl-log.tar.gz -C /tmp private-command.log crawl-pages
-            bash tools/age-file.sh seal /tmp/crawl-log.tar.gz crawl-log.age
+            bash tools/age-file.sh seal /tmp/crawl-log.tar.gz crawl-log.age "$PRIVATE_LOG_RECIPIENT"
             rm -f /tmp/crawl-log.tar.gz
           fi
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/crawl.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the crawl log" >&2
           rm -rf /tmp/private-command.log "$CRAWL_PAGE_DUMP"
           if [ "$status" = 3 ]; then
             echo "DEFAULT_CRAWL_FAILED=1" >> "$GITHUB_ENV"
@@ -443,6 +459,8 @@ jobs:
         run: |
           status=0
           cargo run --release -- analyze > /tmp/private-command.log 2>&1 || status=$?
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/analyze.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the rebuild log" >&2
           rm -f /tmp/private-command.log
           if [ "$status" != 0 ]; then
             echo "Private rebuild failed with exit code $status; output withheld" >&2
@@ -457,6 +475,8 @@ jobs:
         run: |
           status=0
           npm run build > /tmp/private-command.log 2>&1 || status=$?
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/build.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the build log" >&2
           rm -f /tmp/private-command.log
           if [ "$status" != 0 ]; then
             echo "Private build failed with exit code $status; output withheld" >&2
@@ -466,6 +486,8 @@ jobs:
         run: |
           status=0
           npm run check:bundle > /tmp/private-command.log 2>&1 || status=$?
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/check-bundle.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the bundle check log" >&2
           rm -f /tmp/private-command.log
           if [ "$status" != 0 ]; then
             echo "Private bundle check failed with exit code $status; output withheld" >&2
@@ -475,6 +497,8 @@ jobs:
         run: |
           status=0
           npm run check:public > /tmp/private-command.log 2>&1 || status=$?
+          mkdir -p "$RUNNER_TEMP/private-logs"
+          bash tools/age-file.sh seal /tmp/private-command.log "$RUNNER_TEMP/private-logs/check-public.age" "$PRIVATE_LOG_RECIPIENT" || echo "Could not seal the public-tree check log" >&2
           rm -f /tmp/private-command.log
           if [ "$status" != 0 ]; then
             echo "Private public-tree check failed with exit code $status; output withheld" >&2
@@ -603,6 +627,14 @@ jobs:
             # every guild in progress finished: a leftover copy would make the next run resume a crawl that is already saved
             gh release delete-asset site crawl-progress.json.age --yes
           fi
+      - if: always()
+        name: Upload sealed step logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: private-logs
+          path: ${{ runner.temp }}/private-logs/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Fail when a guild this run had to crawl was not crawled
         if: env.DEFAULT_CRAWL_FAILED == '1'
         run: |
