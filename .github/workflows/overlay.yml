@@ -1,0 +1,75 @@
+name: Overlay transport
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: Review-pinned SHA-256 of a staged sealed asset
+        required: true
+        type: string
+      publish:
+        description: Publish an independently approved sealed asset
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: renderer-overlay
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      environment_id: ${{ steps.protection.outputs.environment_id }}
+    env:
+      OVERLAY_DIGEST: ${{ inputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: node --test .github/scripts/overlay-transport.test.mjs
+      - name: Verify staged sealed asset
+        run: node .github/scripts/overlay-transport.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Require an existing reviewed environment before scheduling writes
+        if: inputs.publish && github.run_attempt == '1'
+        id: protection
+        run: node .github/scripts/overlay-transport.mjs --preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && inputs.publish && needs.verify.outputs.environment_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    environment: renderer-publish
+    permissions:
+      actions: read
+      contents: write
+    env:
+      OVERLAY_DIGEST: ${{ inputs.digest }}
+      OVERLAY_ENVIRONMENT_ID: ${{ needs.verify.outputs.environment_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Reverify and publish immutable sealed asset
+        run: node .github/scripts/overlay-transport.mjs --publish
+        env:
+          GH_TOKEN: ${{ github.token }}
