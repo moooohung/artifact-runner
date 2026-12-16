@@ -24,7 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     permissions:
+      actions: read
       contents: read
+    outputs:
+      environment_id: ${{ steps.protection.outputs.environment_id }}
     env:
       OVERLAY_DIGEST: ${{ inputs.digest }}
     steps:
@@ -40,17 +43,24 @@ jobs:
         run: node .github/scripts/overlay-transport.mjs
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Require an existing reviewed environment before scheduling writes
+        if: inputs.publish && github.run_attempt == '1'
+        id: protection
+        run: node .github/scripts/overlay-transport.mjs --preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
   publish:
     needs: verify
-    if: github.ref == 'refs/heads/main' && inputs.publish
+    if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && inputs.publish && needs.verify.outputs.environment_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 4
     environment: renderer-publish
     permissions:
+      actions: read
       contents: write
     env:
       OVERLAY_DIGEST: ${{ inputs.digest }}
-      OVERLAY_APPROVED_SHA256: ${{ vars.OVERLAY_APPROVED_SHA256 }}
+      OVERLAY_ENVIRONMENT_ID: ${{ needs.verify.outputs.environment_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

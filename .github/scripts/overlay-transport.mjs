@@ -1,8 +1,9 @@
 // Transport reviewed sealed bytes only. No App checkout, execution, or keys.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFile} from 'node:fs/promises';
+import {appendFile,readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
+import {checkRun,preflight,requireApproval} from './overlay-approval.mjs';
 
 const pin=/^[0-9a-f]{64}$/;
 const cap=34*1024**2;
@@ -41,12 +42,12 @@ async function bytes(response,limit){
   }
   return Buffer.concat(out,size);
 }
-export async function transport({repo,ref,token,digest,policy,publish=false,approvedEnvDigest,now=Math.floor(Date.now()/1000),request=fetch}) {
+export async function transport({repo,ref,token,digest,policy,publish=false,run,now=Math.floor(Date.now()/1000),request=fetch}) {
   assert.equal(ref,'refs/heads/main','official protected branch required');
   assert.ok(/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/.test(repo),'bad repository identity');
   assert.ok(typeof token==='string'&&token.length>0,'no scoped repository token');
   const approval=entry(policy,digest,now);
-  if(publish)assert.equal(approvedEnvDigest,digest,'protected publication environment did not approve these bytes');
+  if(publish)checkRun(run);
   const file='overlay-'+digest+'.age';
   const api='https://api.github.com/repos/'+repo;
   const headers={Accept:'application/vnd.github+json',Authorization:'Bearer '+token,'X-GitHub-Api-Version':'2022-11-28'};
@@ -76,6 +77,8 @@ export async function transport({repo,ref,token,digest,policy,publish=false,appr
   assert.deepEqual(data.subarray(0,age.length),age,'staged payload must be sealed, not plaintext');
   assert.equal(hash(data),digest,'staged bytes differ from the review pin');
   if(!publish)return {verified:true,published:false,bytes:data.length};
+  // Pin both the exact reviewed bytes and a receipt for this specific run.
+  await requireApproval({repo,token,run,request});
   const delivery=await json(api+'/releases/tags/overlays');
   assert.equal(delivery.tag_name,'overlays','not the delivery release');
   assert.ok(!delivery.draft&&Number.isSafeInteger(delivery.id)&&delivery.id>0&&Array.isArray(delivery.assets),'existing delivery release required');
@@ -85,6 +88,8 @@ export async function transport({repo,ref,token,digest,policy,publish=false,appr
     assert.ok(old[0].digest==='sha256:'+digest&&old[0].size===data.length&&old[0].state==='uploaded','conflicting existing delivery asset');
     return {verified:true,published:true,alreadyPresent:true,bytes:data.length};
   }
+  // Recheck after the transfer and release lookup before the only write.
+  await requireApproval({repo,token,run,request});
   const posted=await json('https://uploads.github.com/repos/'+repo+'/releases/'+delivery.id+'/assets?name='+file,{
     method:'POST',headers:{'Content-Type':'application/octet-stream'},body:data,
   });
@@ -95,10 +100,24 @@ export async function transport({repo,ref,token,digest,policy,publish=false,appr
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   try {
     const policy=JSON.parse(await readFile(new URL('../approved-overlays.json',import.meta.url),'utf8'));
-    const result=await transport({repo:process.env.GITHUB_REPOSITORY,ref:process.env.GITHUB_REF,
-      token:process.env.GH_TOKEN,digest:process.env.OVERLAY_DIGEST,policy,publish:process.argv.includes('--publish'),
-      approvedEnvDigest:process.env.OVERLAY_APPROVED_SHA256});
-    console.log(JSON.stringify(result));
+    const env=process.env;
+    const conf={repo:env.GITHUB_REPOSITORY,ref:env.GITHUB_REF,token:env.GH_TOKEN,digest:env.OVERLAY_DIGEST,policy};
+    if(process.argv.includes('--preflight')){
+      assert.equal(conf.ref,'refs/heads/main','official protected branch required');
+      assert.equal(env.GITHUB_EVENT_NAME,'workflow_dispatch','publication requires a reviewed manual dispatch');
+      assert.equal(env.GITHUB_RUN_ATTEMPT,'1','a new reviewed dispatch is required instead of rerunning publication');
+      entry(policy,conf.digest,Math.floor(Date.now()/1000));
+      const id=await preflight(conf);
+      assert.ok(env.GITHUB_OUTPUT,'no workflow output target');
+      await appendFile(env.GITHUB_OUTPUT,'environment_id='+id+'\n');
+      console.log('Existing reviewed publication environment verified.');
+    }else{
+      const result=await transport({...conf,publish:process.argv.includes('--publish'),run:{
+        id:env.GITHUB_RUN_ID,attempt:env.GITHUB_RUN_ATTEMPT,event:env.GITHUB_EVENT_NAME,
+        actor:env.GITHUB_ACTOR_ID,environmentId:env.OVERLAY_ENVIRONMENT_ID,
+      }});
+      console.log(JSON.stringify(result));
+    }
   } catch(e){
     const reason=e?.code==='ERR_ASSERTION'?String(e.message).split('\n')[0]:'checked transfer or policy failed; verify release status';
     console.error('Overlay was not verified: '+reason);
