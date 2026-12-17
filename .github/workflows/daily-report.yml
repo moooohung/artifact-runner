@@ -208,7 +208,8 @@ jobs:
     needs: probe
     permissions:
       contents: write
-    # a failed probe job must not lose the trigger: crawl as if the plan said so (the crawl itself still fails open)
+    # a failed probe job must not lose a requested daily crawl: crawl as if the plan said so (the crawl itself still
+    # fails open). Crawling stays opt-in: a run that asked for none (game-snapshot) only rebuilds, even then.
     if: >-
       always() && needs.probe.result != 'cancelled' &&
       (needs.probe.result == 'failure' || needs.probe.outputs.needed == 'true' || needs.probe.outputs.daily != 'true')
@@ -237,7 +238,7 @@ jobs:
         with:
           workspaces: source
       - name: Set up Chrome and Xvfb
-        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         run: |
           CHROMIUM_REVISION=1255
           CHROMIUM_URL="https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip"
@@ -301,7 +302,7 @@ jobs:
         run: |
           test -n "$BUILD_KEY"
       - name: Reach the data source through Cloudflare WARP
-        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         timeout-minutes: 10
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
@@ -392,7 +393,7 @@ jobs:
             gunzip -f .private/game.csv.gz
             echo "GAME_SNAPSHOT=$PWD/.private/game.csv" >> "$GITHUB_ENV"
           fi
-      - if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
+      - if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         id: crawl
         name: Crawl with Chrome
         # the crawler stops one guild after 205 minutes at the source host's pace; the rest is the release build
@@ -455,7 +456,7 @@ jobs:
             gh release upload site crawl-progress.json.age --clobber
           fi
       - name: Rebuild from snapshot
-        if: needs.probe.outputs.daily != 'true' && github.event_name != 'schedule' && !inputs.one_guild && !inputs.crawl && needs.probe.result != 'failure'
+        if: needs.probe.outputs.daily != 'true' && github.event_name != 'schedule' && !inputs.one_guild && !inputs.crawl && !(inputs.daily && needs.probe.result == 'failure')
         run: |
           status=0
           cargo run --release -- analyze > /tmp/private-command.log 2>&1 || status=$?
@@ -467,7 +468,7 @@ jobs:
             exit "$status"
           fi
       - name: Stage history portraits
-        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         run: |
           mkdir -p .private/history-portraits/dist
           cp -a dist/.avatars dist/avatars .private/history-portraits/dist/
@@ -506,7 +507,7 @@ jobs:
           fi
       - name: Commit snapshot
         id: snapshot
-        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -572,16 +573,20 @@ jobs:
           # the site server's age key is the only one that opens the member data
           SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
         run: |
+          # the app's own model list sets how many creature models ship, so a new creature needs no edit here
+          model_count=$(node --input-type=module -e "import { MODEL_SOURCES } from './tools/asset-names.mjs'; console.log(MODEL_SOURCES.length)")
+          model_names=$(node --input-type=module -e "import { MODEL_SOURCES } from './tools/asset-names.mjs'; console.log(MODEL_SOURCES.map((n) => n.replace(/\.bin\$/, '')).join('|'))")
+          test "$model_count" -gt 0
           models=(dist/assets/*.bin)
-          test "${#models[@]}" -eq 14
+          test "${#models[@]}" -eq "$model_count"
           for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
           test -d dist/private
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
           tar -czf part-1.tar.gz -C dist --exclude=./private .
           # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
           tar -tzf part-1.tar.gz > site-files.txt
-          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq 14
-          if grep -Eq '(sea-turtle|manta|whale|shark|angler|campfire|campfire-flame|barnacles)\.bin$' site-files.txt; then echo "a creature model under its name"; exit 1; fi
+          test "$(grep -c '^\./assets/[A-Za-z0-9_-]\{8\}\.bin$' site-files.txt)" -eq "$model_count"
+          if grep -Eq "/($model_names)\.bin\$" site-files.txt; then echo "a creature model under its name"; exit 1; fi
           if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
           RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-1.tar.gz part-1.tar.gz.age
           rm -f part-1.tar.gz
@@ -591,7 +596,7 @@ jobs:
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
           gh release upload site part-1.tar.gz.age part-2.tar.gz.age --clobber
       - name: Publish guild history
-        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || needs.probe.result == 'failure'
+        if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
