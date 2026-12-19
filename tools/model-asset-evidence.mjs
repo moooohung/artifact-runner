@@ -51,13 +51,13 @@ export async function inspectModels(assets, expectedDigest) {
     const { stamp, ...model } = await hashRegularFile(join(assets, name));
     models.push({ name, ...model }); stamps.push(stamp);
   }
+  if (JSON.stringify(names) !== JSON.stringify(await namesIn(assets))) {
+    throw new Error('Model inventory changed during inspection');
+  }
   for (let i = 0; i < names.length; i++) {
     if (!sameFile(stamps[i], await lstat(join(assets, names[i]), { bigint: true }))) {
       throw new Error('Model inventory changed during inspection');
     }
-  }
-  if (JSON.stringify(names) !== JSON.stringify(await namesIn(assets))) {
-    throw new Error('Model inventory changed during inspection');
   }
   const inventory = { version: 1, models };
   const inventorySha256 = createHash('sha256').update(JSON.stringify(inventory)).digest('hex');
@@ -87,7 +87,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       console.log(JSON.stringify(report, null, 2));
       if (!report.preflightPass) process.exitCode = 1;
     } catch (error) {
-      console.error('Model inventory is not inspectable:', error.code ?? error.message);
+      console.error('Model inventory is not inspectable:', error.path ?? assets, error.message);
       process.exitCode = 2;
     }
   }

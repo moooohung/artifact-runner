@@ -108,15 +108,32 @@ test('unhashed and uppercase extension filenames are rejected', async (t) => {
   await assert.rejects(inspectModels(assets), /Non-hashed name/);
 });
 
-test('regular-file checks exclude directories and links', async (t) => {
-  const { folder, assets } = await fixture(t);
+test('regular-file checks exclude directories', async (t) => {
+  const { assets } = await fixture(t);
   const object = join(assets, filename(3));
   await rm(object);
   await mkdir(object);
   await assert.rejects(inspectModels(assets), /not a regular file/);
   await rmdir(object);
-  await symlink(join(assets, filename(0)), object, 'file');
+});
+
+test('file symlinks are rejected when the host permits creating one', async (t) => {
+  const { assets } = await fixture(t);
+  const object = join(assets, filename(3));
+  await rm(object);
+  try {
+    await symlink(join(assets, filename(0)), object, 'file');
+  } catch (error) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) {
+      return t.skip('creating file symlinks requires privileges on this Windows host');
+    }
+    throw error;
+  }
   await assert.rejects(inspectModels(assets), /not a regular file/);
+});
+
+test('directory symlinks and Windows junctions are rejected at the inventory root', async (t) => {
+  const { folder, assets } = await fixture(t);
   const alias = join(folder, 'alias');
   await symlink(assets, alias, process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(inspectModels(alias), /regular assets directory/);
@@ -132,4 +149,13 @@ test('invalid arguments and unreadable inventories fail without a partial report
     assert.equal(result.status, 2);
     assert.equal(result.stdout, '');
   }
+});
+
+test('the CLI names the path that could not be inspected', async (t) => {
+  const { folder } = await fixture(t);
+  const missing = join(folder, 'missing-assets');
+  const result = cli(missing);
+  assert.equal(result.status, 2);
+  assert.equal(result.stdout, '');
+  assert.ok(result.stderr.includes(missing));
 });

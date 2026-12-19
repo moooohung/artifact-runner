@@ -43,3 +43,5 @@ frames for comparable desktop and mobile gameplay. Record the original route,
 both routes into the expansion and the return/revisit. Report the instrumentation
 and any samples that could not run. This change supplies package evidence only;
 it has no expanded allowlist or approved runtime budget.
+
+Run all repository tests locally with `npm test`. The inventory rechecks filenames before final file metadata; the filesystem is not snapshotted, so inspect only a completed build that is no longer changing.
