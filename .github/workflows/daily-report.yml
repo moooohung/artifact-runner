@@ -234,6 +234,8 @@ jobs:
       - name: Mask configured hosts
         run: node tools/mask-source-hosts.mjs
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: source
@@ -472,7 +474,15 @@ jobs:
         run: |
           mkdir -p .private/history-portraits/dist
           cp -a dist/.avatars dist/avatars .private/history-portraits/dist/
+      - name: Install the avatar runtime builder
+        # Pinned to the wasm-bindgen crate version the app's tools/browser-avatar-wasm locks.
+        run: |
+          if ! wasm-bindgen --version 2>/dev/null | grep -qx 'wasm-bindgen 0.2.130'; then
+            cargo install --locked wasm-bindgen-cli --version 0.2.130
+          fi
       - name: Build private site
+        env:
+          BROWSER_AVATARS: "1"
         run: |
           status=0
           npm run build > /tmp/private-command.log 2>&1 || status=$?
