@@ -583,9 +583,9 @@ jobs:
           # the site server's age key is the only one that opens the member data
           SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
         run: |
-          # the app's own model list sets how many creature models ship, so a new creature needs no edit here
-          model_count=$(node --input-type=module -e "import { MODEL_SOURCES } from './tools/asset-names.mjs'; console.log(MODEL_SOURCES.length)")
-          model_names=$(node --input-type=module -e "import { MODEL_SOURCES } from './tools/asset-names.mjs'; console.log(MODEL_SOURCES.map((n) => n.replace(/\.bin\$/, '')).join('|'))")
+          # the app's own lists set how many models and course places ship, so a new one needs no edit here
+          model_count=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log([...names.MODEL_SOURCES, ...(names.PLACE_SOURCES ?? [])].length)")
+          model_names=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log([...names.MODEL_SOURCES, ...(names.PLACE_SOURCES ?? [])].map((n) => n.replace(/^.*\//, '').replace(/\.bin\$/, '')).join('|'))")
           test "$model_count" -gt 0
           models=(dist/assets/*.bin)
           test "${#models[@]}" -eq "$model_count"
