@@ -595,7 +595,7 @@ jobs:
           for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
           test -d dist/private
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
-          # the two halves are packed side by side, both from this dist
+          # packed side by side to save time; both still come from this one dist
           (
             tar -czf part-2.tar.gz -C dist private .build
             RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-2.tar.gz part-2.tar.gz.age
