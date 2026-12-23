@@ -238,7 +238,10 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: source
+          # the second is the avatar runtime, a workspace of its own
+          workspaces: |
+            source
+            source/tools/browser-avatar-wasm
       - name: Set up Chrome and Xvfb
         if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         run: |
@@ -592,6 +595,13 @@ jobs:
           for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
           test -d dist/private
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
+          # the two halves are packed side by side, both from this dist
+          (
+            tar -czf part-2.tar.gz -C dist private .build
+            RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-2.tar.gz part-2.tar.gz.age
+            rm -f part-2.tar.gz
+          ) &
+          private_half=$!
           tar -czf part-1.tar.gz -C dist --exclude=./private .
           # listed to a file first: under pipefail, grep -q quitting early would fail tar on a closed pipe
           tar -tzf part-1.tar.gz > site-files.txt
@@ -600,9 +610,7 @@ jobs:
           if grep -q '^\./private' site-files.txt; then echo "member data in the public archive"; exit 1; fi
           RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-1.tar.gz part-1.tar.gz.age
           rm -f part-1.tar.gz
-          tar -czf part-2.tar.gz -C dist private .build
-          RUNNER_AGE_RECIPIENT="$SITE_AGE_RECIPIENT" bash tools/age-file.sh seal part-2.tar.gz part-2.tar.gz.age
-          rm -f part-2.tar.gz
+          wait "$private_half"
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
           gh release upload site part-1.tar.gz.age part-2.tar.gz.age --clobber
       - name: Publish guild history
