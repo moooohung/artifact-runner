@@ -1,0 +1,165 @@
+name: Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque job id
+        required: true
+        type: string
+
+run-name: ${{ inputs.job_id }}
+
+permissions:
+  contents: read
+
+env:
+  RUNNER_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
+  PRIVATE_LOG_RECIPIENT: age13jpu56zyar3dt6mj2t99k3nkz8nh2kqj5ww6qka3h4sh4jmlepcqjny428
+
+concurrency:
+  group: run-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install age
+        run: |
+          set -euo pipefail
+          AGE_URL="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+          AGE_SHA256="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+          curl -fsSL "$AGE_URL" -o "$RUNNER_TEMP/age.tar.gz"
+          echo "$AGE_SHA256  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+          rm -f "$RUNNER_TEMP/age.tar.gz"
+      - name: Run sealed job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ inputs.job_id }}
+          APP_REPO: ${{ secrets.APP_REPO }}
+          PRIVATE_REPO_READ_KEY: ${{ secrets.PRIVATE_REPO_READ_KEY }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$JOB_ID" =~ ^[a-f0-9]{16,32}$ ]]; then
+            echo "Invalid job id" >&2
+            exit 2
+          fi
+          WORK="$RUNNER_TEMP/work"
+          SRC="$WORK/src"
+          IN="$WORK/in"
+          OUT="$WORK/out"
+          LOG="$WORK/run.log"
+          KEY="$WORK/id.key"
+          SSH_KEY="$WORK/repo.key"
+          KNOWN="$WORK/known_hosts"
+          mkdir -p "$SRC" "$IN" "$OUT" "$OUT/files" "$WORK/lock"
+          : > "$LOG"
+          trap 'rm -f "$KEY" "$SSH_KEY" "$KNOWN"' EXIT
+          umask 077
+          printf '%s' "$RUNNER_AGE_IDENTITY" > "$KEY"
+          chmod 600 "$KEY"
+
+          echo "=== fetch input ===" >> "$LOG"
+          gh release download shots-in -R "$GITHUB_REPOSITORY" -p "in-${JOB_ID}.age" --dir "$WORK" >> "$LOG" 2>&1
+          age -d -i "$KEY" -o "$WORK/in.tar.gz" "$WORK/in-${JOB_ID}.age" >> "$LOG" 2>&1
+          rm -f "$WORK/in-${JOB_ID}.age" "$KEY"
+          unset RUNNER_AGE_IDENTITY
+          tar -xzf "$WORK/in.tar.gz" -C "$IN" >> "$LOG" 2>&1
+          rm -f "$WORK/in.tar.gz"
+
+          read_meta() {
+            node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m[process.argv[2]] ?? '');" "$IN/job.json" "$1"
+          }
+          REF="$(read_meta ref)"
+          CMD="$(read_meta cmd)"
+          DO_NPM_CI="$(read_meta npm_ci)"
+          DO_BUILD="$(read_meta build)"
+          DO_VITE_BUILD="$(read_meta vite_build)"
+          if [ -z "$REF" ] || [ -z "$CMD" ]; then
+            echo "Missing ref or cmd in job.json" >> "$LOG"
+            exit 2
+          fi
+
+          echo "=== checkout ===" >> "$LOG"
+          printf '%s\n' "$PRIVATE_REPO_READ_KEY" | tr -d '\r' > "$SSH_KEY"
+          chmod 600 "$SSH_KEY"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$KNOWN"
+          test -s "$KNOWN"
+          export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN"
+          git -C "$SRC" init -q >> "$LOG" 2>&1
+          git -C "$SRC" remote add origin "git@github.com:${APP_REPO}.git" >> "$LOG" 2>&1
+          git -C "$SRC" fetch --depth 1 origin "$REF" >> "$LOG" 2>&1
+          git -C "$SRC" checkout --detach FETCH_HEAD >> "$LOG" 2>&1
+          rm -f "$SSH_KEY" "$KNOWN"
+          unset PRIVATE_REPO_READ_KEY APP_REPO GH_TOKEN GIT_SSH_COMMAND
+
+          while IFS= read -r line; do
+            [ -n "$line" ] && export "$line"
+          done < <(node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); for (const [k,v] of Object.entries(m.env||{})) console.log(k+'='+v);" "$IN/job.json")
+
+          if [ "$DO_NPM_CI" = "true" ] || [ "$DO_BUILD" = "true" ] || [ "$DO_VITE_BUILD" = "true" ]; then
+            echo "=== npm ci ===" >> "$LOG"
+            (cd "$SRC" && npm ci) >> "$LOG" 2>&1
+          fi
+          if [ "$DO_BUILD" = "true" ]; then
+            echo "=== npm run build ===" >> "$LOG"
+            (cd "$SRC" && npm run build) >> "$LOG" 2>&1
+          elif [ "$DO_VITE_BUILD" = "true" ]; then
+            echo "=== vite build ===" >> "$LOG"
+            (cd "$SRC" && npx vite build) >> "$LOG" 2>&1
+          fi
+
+          echo "=== job ===" >> "$LOG"
+          export HEADLESS_LOCK_DIR="$WORK/lock"
+          export SHOT_SRC="$SRC"
+          export SHOT_IN="$IN"
+          export SHOT_OUT="$OUT/files"
+          set +e
+          (cd "$SRC" && bash -c "$CMD") >> "$LOG" 2>&1
+          JOB_EXIT=$?
+          set -e
+          printf '%s\n' "$JOB_EXIT" > "$OUT/exit-code.txt"
+          echo "=== job exit $JOB_EXIT ===" >> "$LOG"
+
+          while IFS= read -r pat; do
+            [ -z "$pat" ] && continue
+            (cd "$SRC" && shopt -s globstar nullglob && for p in $pat; do
+              if [ -e "$p" ]; then
+                dest="$OUT/files/$(dirname "$p")"
+                mkdir -p "$dest"
+                cp -a "$p" "$dest/"
+              fi
+            done) >> "$LOG" 2>&1 || true
+          done < <(node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); for (const p of (m.out_paths||[])) console.log(p);" "$IN/job.json")
+
+          exit "$JOB_EXIT"
+      - name: Seal output
+        if: always()
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/work"
+          OUT="$WORK/out"
+          LOG="$WORK/run.log"
+          mkdir -p "$OUT"
+          [ -f "$LOG" ] && cp "$LOG" "$OUT/run.log"
+          tar -czf "$WORK/out.tar.gz" -C "$OUT" .
+          age -r "$PRIVATE_LOG_RECIPIENT" -o "$RUNNER_TEMP/shot-out.age" "$WORK/out.tar.gz"
+          rm -rf "$WORK"
+      - name: Upload sealed output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: out-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/shot-out.age
+          if-no-files-found: error
+          retention-days: 3
