@@ -24,6 +24,23 @@ state.calls.push(args);
 
 const sha256 = (buf) => 'sha256:' + crypto.createHash('sha256').update(buf).digest('hex');
 
+function matchFault(op, asset, targetName) {
+  const list = state.faults || [];
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (f.remaining !== undefined && f.remaining <= 0) continue;
+    if (f.op !== op) continue;
+    if (f.id !== undefined && f.id !== asset.id) continue;
+    if (f.name !== undefined && f.name !== asset.name) continue;
+    if (f.nameIncludes !== undefined && !asset.name.includes(f.nameIncludes)) continue;
+    if (f.to !== undefined && f.to !== targetName) continue;
+    if (f.toIncludes !== undefined && !(targetName || '').includes(f.toIncludes)) continue;
+    if (f.remaining !== undefined) f.remaining--;
+    return f;
+  }
+  return null;
+}
+
 if (args[0] === 'api') {
   let method = 'GET';
   let url = '';
@@ -43,13 +60,35 @@ if (args[0] === 'api') {
   }
   if (method === 'DELETE' && /\\/assets\\/(\\d+)$/.test(url)) {
     const id = Number(url.match(/\\/assets\\/(\\d+)$/)[1]);
-    state.assets = state.assets.filter((a) => a.id !== id);
+    const a = state.assets.find((x) => x.id === id);
+    if (!a) { console.error('HTTP 404: Not Found'); save(); process.exit(1); }
+    const fault = matchFault('DELETE', a);
+    if (fault && fault.lost) {
+      state.assets = state.assets.filter((x) => x.id !== id);
+      console.error(fault.error || 'HTTP 502: Bad Gateway');
+      save(); process.exit(1);
+    }
+    if (fault) {
+      console.error(fault.error || 'HTTP 403: Forbidden');
+      save(); process.exit(1);
+    }
+    state.assets = state.assets.filter((x) => x.id !== id);
     save(); process.exit(0);
   }
   if (method === 'PATCH' && /\\/assets\\/(\\d+)$/.test(url)) {
     const id = Number(url.match(/\\/assets\\/(\\d+)$/)[1]);
     const a = state.assets.find((x) => x.id === id);
     if (!a) { console.error('HTTP 404: Not Found'); save(); process.exit(1); }
+    const fault = matchFault('PATCH', a, fields.name);
+    if (fault && fault.lost) {
+      if (fields.name) a.name = fields.name;
+      console.error(fault.error || 'HTTP 502: Bad Gateway');
+      save(); process.exit(1);
+    }
+    if (fault) {
+      console.error(fault.error || 'HTTP 403: Forbidden');
+      save(); process.exit(1);
+    }
     if (fields.name) a.name = fields.name;
     console.log(JSON.stringify(a));
     save(); process.exit(0);
@@ -80,14 +119,14 @@ console.error('unexpected gh:', args.join(' '));
 save(); process.exit(1);
 `;
 
-async function setup(t, initialAssets, uploadResults) {
+async function setup(t, initialAssets, uploadResults, faults = []) {
   const dir = await mkdtemp(join(tmpdir(), 'release-upload-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const ghPath = join(dir, 'gh');
   await writeFile(ghPath, FAKE_GH, 'utf8');
   await chmod(ghPath, 0o755);
   const statePath = join(dir, 'state.json');
-  await writeFile(statePath, JSON.stringify({ releaseId: 10, nextId: 100, assets: initialAssets, uploadResults, calls: [] }));
+  await writeFile(statePath, JSON.stringify({ releaseId: 10, nextId: 100, assets: initialAssets, uploadResults, faults, calls: [] }));
   const p1 = join(dir, 'part-1.tar.gz.age');
   const p2 = join(dir, 'part-2.tar.gz.age');
   const b1 = Buffer.from('new-part-1');
@@ -106,7 +145,12 @@ async function setup(t, initialAssets, uploadResults) {
     },
   });
   const state = async () => JSON.parse(await readFile(statePath, 'utf8'));
-  return { dir, p1, p2, b1, b2, run, state };
+  const clearFaults = async () => {
+    const st = await state();
+    st.faults = [];
+    await writeFile(statePath, JSON.stringify(st, null, 2));
+  };
+  return { dir, p1, p2, b1, b2, run, state, clearFaults };
 }
 
 test('cut upload keeps old pair intact and leaves no temp assets', async (t) => {
@@ -152,4 +196,71 @@ test('permanent error fails immediately without retrying', async (t) => {
   const st = await fx.state();
   assert.equal(st.calls.filter((c) => c[0] === 'release' && c[1] === 'upload').length, 1);
   assert.deepEqual(st.assets.map((a) => [a.id, a.name]), [[1, 'part-1.tar.gz.age']]);
+});
+
+const SWAP_CASES = [
+  { label: 'backup part-1', fault: { op: 'PATCH', id: 1, toIncludes: 'part-1.tar.gz.age.bak-' }, expectNew: false },
+  { label: 'backup part-2', fault: { op: 'PATCH', id: 2, toIncludes: 'part-2.tar.gz.age.bak-' }, expectNew: false },
+  { label: 'promote part-1', fault: { op: 'PATCH', nameIncludes: 'part-1.tar.gz.age.tmp-', to: 'part-1.tar.gz.age' }, expectNew: false },
+  { label: 'promote part-2', fault: { op: 'PATCH', nameIncludes: 'part-2.tar.gz.age.tmp-', to: 'part-2.tar.gz.age' }, expectNew: false },
+  { label: 'delete backup part-1', fault: { op: 'DELETE', id: 1 }, expectNew: true },
+  { label: 'delete backup part-2', fault: { op: 'DELETE', id: 2 }, expectNew: true },
+];
+
+for (const c of SWAP_CASES) {
+  test(`swap failure at ${c.label} keeps matching pair and next run ends clean`, async (t) => {
+    const old1 = { id: 1, name: 'part-1.tar.gz.age', size: 5, state: 'uploaded', digest: sha(Buffer.from('old-1')) };
+    const old2 = { id: 2, name: 'part-2.tar.gz.age', size: 5, state: 'uploaded', digest: sha(Buffer.from('old-2')) };
+    const fx = await setup(t, [old1, old2], [{ ok: true }, { ok: true }], [{ ...c.fault, error: 'HTTP 403: Forbidden' }]);
+    const res1 = fx.run(fx.p1, fx.p2);
+    assert.notEqual(res1.status, 0);
+    const st1 = await fx.state();
+    const a1 = st1.assets.find((a) => a.name === 'part-1.tar.gz.age');
+    const a2 = st1.assets.find((a) => a.name === 'part-2.tar.gz.age');
+    assert.ok(a1 && a2, `expected both final names after ${c.label} failure`);
+    if (c.expectNew) {
+      assert.equal(a1.digest, sha(fx.b1));
+      assert.equal(a2.digest, sha(fx.b2));
+    } else {
+      assert.equal(a1.digest, old1.digest);
+      assert.equal(a2.digest, old2.digest);
+    }
+    await fx.clearFaults();
+    const res2 = fx.run(fx.p1, fx.p2);
+    assert.equal(res2.status, 0, res2.stderr);
+    const st2 = await fx.state();
+    assert.deepEqual(st2.assets.map((a) => a.name).sort(), ['part-1.tar.gz.age', 'part-2.tar.gz.age']);
+    assert.equal(st2.assets.find((a) => a.name === 'part-1.tar.gz.age').digest, sha(fx.b1));
+    assert.equal(st2.assets.find((a) => a.name === 'part-2.tar.gz.age').digest, sha(fx.b2));
+  });
+
+  test(`swap lost answer at ${c.label} finishes cleanly with matching pair`, async (t) => {
+    const old1 = { id: 1, name: 'part-1.tar.gz.age', size: 5, state: 'uploaded', digest: sha(Buffer.from('old-1')) };
+    const old2 = { id: 2, name: 'part-2.tar.gz.age', size: 5, state: 'uploaded', digest: sha(Buffer.from('old-2')) };
+    const fx = await setup(t, [old1, old2], [{ ok: true }, { ok: true }], [{ ...c.fault, lost: true, remaining: 1 }]);
+    const res = fx.run(fx.p1, fx.p2);
+    assert.equal(res.status, 0, res.stderr);
+    const st = await fx.state();
+    assert.deepEqual(st.assets.map((a) => a.name).sort(), ['part-1.tar.gz.age', 'part-2.tar.gz.age']);
+    assert.equal(st.assets.find((a) => a.name === 'part-1.tar.gz.age').digest, sha(fx.b1));
+    assert.equal(st.assets.find((a) => a.name === 'part-2.tar.gz.age').digest, sha(fx.b2));
+  });
+}
+
+test('next run recovers missing final asset from backup before cleaning leftovers', async (t) => {
+  const bak = { id: 7, name: 'part-1.tar.gz.age.bak-123-1-1', size: 5, state: 'uploaded', digest: sha(Buffer.from('old-1')) };
+  const fx = await setup(t, [bak], [{ ok: false, error: 'HTTP 422: Validation Failed' }]);
+  const res = fx.run(fx.p1);
+  assert.notEqual(res.status, 0);
+  const st = await fx.state();
+  assert.deepEqual(st.assets.map((a) => [a.id, a.name]), [[7, 'part-1.tar.gz.age']]);
+});
+
+test('next run recovers missing final asset from verified temp before cleaning leftovers', async (t) => {
+  const tmp = { id: 8, name: 'part-1.tar.gz.age.tmp-123-1-1', size: 5, state: 'uploaded', digest: sha(Buffer.from('old-1')) };
+  const fx = await setup(t, [tmp], [{ ok: false, error: 'HTTP 422: Validation Failed' }]);
+  const res = fx.run(fx.p1);
+  assert.notEqual(res.status, 0);
+  const st = await fx.state();
+  assert.deepEqual(st.assets.map((a) => [a.id, a.name]), [[8, 'part-1.tar.gz.age']]);
 });
