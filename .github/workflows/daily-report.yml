@@ -231,6 +231,13 @@ jobs:
           path: source
           ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
           persist-credentials: false
+      - name: Check out release upload helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .runner
+          sparse-checkout: tools/release-upload.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Mask configured hosts
         run: node tools/mask-source-hosts.mjs
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -453,12 +460,12 @@ jobs:
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
           if [ -f data/guilds/crawl-attempts.json ]; then
             bash tools/age-file.sh seal data/guilds/crawl-attempts.json crawl-attempts.json.age
-            gh release upload site crawl-attempts.json.age --clobber
+            bash "$GITHUB_WORKSPACE/.runner/tools/release-upload.sh" site crawl-attempts.json.age
           fi
           # only new progress is saved this early; a record a finished guild dropped waits until its snapshot is in the history archive
           if [ "$CRAWL_PROGRESS_SAVED" = 1 ] && [ -f data/guilds/crawl-progress.json ]; then
             bash tools/age-file.sh seal data/guilds/crawl-progress.json crawl-progress.json.age
-            gh release upload site crawl-progress.json.age --clobber
+            bash "$GITHUB_WORKSPACE/.runner/tools/release-upload.sh" site crawl-progress.json.age
           fi
       - name: Rebuild from snapshot
         if: needs.probe.outputs.daily != 'true' && github.event_name != 'schedule' && !inputs.one_guild && !inputs.crawl && !(inputs.daily && needs.probe.result == 'failure')
@@ -612,7 +619,7 @@ jobs:
           rm -f part-1.tar.gz
           wait "$private_half"
           gh release view site > /dev/null 2>&1 || gh release create site --title site --notes "Latest built site." --latest=false
-          gh release upload site part-1.tar.gz.age part-2.tar.gz.age --clobber
+          bash "$GITHUB_WORKSPACE/.runner/tools/release-upload.sh" site part-1.tar.gz.age part-2.tar.gz.age
       - name: Publish guild history
         if: needs.probe.outputs.daily == 'true' || github.event_name == 'schedule' || inputs.one_guild || inputs.crawl || (inputs.daily && needs.probe.result == 'failure')
         env:
@@ -632,10 +639,10 @@ jobs:
           node tools/check-history-archive.mjs history.tar.gz . .private/history-archive >> /tmp/private-check.log 2>&1
           rm -f /tmp/private-check.log
           bash tools/age-file.sh seal history.tar.gz history.tar.gz.age
-          # --clobber deletes before it uploads; the next copy keeps one complete archive at every moment
+          # upload under temporary names, verify, and swap so neither copy is deleted before the new one is complete
           cp history.tar.gz.age history-next.tar.gz.age
-          gh release upload site history-next.tar.gz.age --clobber
-          gh release upload site history.tar.gz.age --clobber
+          bash "$GITHUB_WORKSPACE/.runner/tools/release-upload.sh" site history-next.tar.gz.age
+          bash "$GITHUB_WORKSPACE/.runner/tools/release-upload.sh" site history.tar.gz.age
       # after the history archive holds the finished guild's snapshot, so a failed build or upload never drops progress that is not saved elsewhere
       - name: Sync the crawl progress record
         if: (github.event_name == 'schedule' || inputs.one_guild) && steps.crawl.outcome == 'success'
@@ -645,7 +652,7 @@ jobs:
         run: |
           if [ -f data/guilds/crawl-progress.json ]; then
             bash tools/age-file.sh seal data/guilds/crawl-progress.json crawl-progress.json.age
-            gh release upload site crawl-progress.json.age --clobber
+            bash "$GITHUB_WORKSPACE/.runner/tools/release-upload.sh" site crawl-progress.json.age
           elif gh release view site --json assets --jq '.assets[].name' | grep -Fxq 'crawl-progress.json.age'; then
             # every guild in progress finished: a leftover copy would make the next run resume a crawl that is already saved
             gh release delete-asset site crawl-progress.json.age --yes
