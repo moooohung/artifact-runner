@@ -1,133 +1,155 @@
-name: Render probe
+name: Render
 
 on:
-  push:
-    branches: [feat/mac-render]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque job id
+        required: true
+        type: string
+
+run-name: ${{ inputs.job_id }}
 
 permissions:
   contents: read
 
 env:
+  RUNNER_AGE_RECIPIENT: age1n4s4vz7axwwgkxu60xjpshm20rd9al923xh78h4f97ctzs7q5f3qz57jyz
   PRIVATE_LOG_RECIPIENT: age13jpu56zyar3dt6mj2t99k3nkz8nh2kqj5ww6qka3h4sh4jmlepcqjny428
 
+concurrency:
+  group: render-${{ inputs.job_id }}
+  cancel-in-progress: false
+
 jobs:
-  probe:
+  render:
     runs-on: macos-26
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Probe graphics adapter
+      - name: Install age
         run: |
           set -euo pipefail
-          CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-          "$CHROME" --version
-          system_profiler SPDisplaysDataType || true
-          cat << 'EOF' > "$RUNNER_TEMP/probe.mjs"
-          import { spawn } from 'node:child_process';
-          import { createServer } from 'node:http';
-          import { mkdtemp, rm } from 'node:fs/promises';
-          import { tmpdir } from 'node:os';
-          import { join } from 'node:path';
+          AGE_URL="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz"
+          AGE_SHA256="4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"
+          curl -fsSL "$AGE_URL" -o "$RUNNER_TEMP/age.tar.gz"
+          echo "$AGE_SHA256  $RUNNER_TEMP/age.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+          rm -f "$RUNNER_TEMP/age.tar.gz"
+      - name: Run sealed job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ inputs.job_id }}
+          APP_REPO: ${{ secrets.APP_REPO }}
+          PRIVATE_REPO_READ_KEY: ${{ secrets.PRIVATE_REPO_READ_KEY }}
+          RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$JOB_ID" =~ ^[a-f0-9]{16,32}$ ]]; then
+            echo "Invalid job id" >&2
+            exit 2
+          fi
+          WORK="$RUNNER_TEMP/work"
+          SRC="$WORK/src"
+          IN="$WORK/in"
+          OUT="$WORK/out"
+          LOG="$WORK/run.log"
+          KEY="$WORK/id.key"
+          SSH_KEY="$WORK/repo.key"
+          KNOWN="$WORK/known_hosts"
+          mkdir -p "$SRC" "$IN" "$OUT" "$WORK/lock"
+          : > "$LOG"
+          trap 'rm -f "$KEY" "$SSH_KEY" "$KNOWN"' EXIT
+          umask 077
+          printf '%s' "$RUNNER_AGE_IDENTITY" > "$KEY"
+          chmod 600 "$KEY"
 
-          const server = createServer((req, res) => {
-            res.writeHead(200, { 'content-type': 'text/html' });
-            res.end('<!doctype html><canvas id="c" width="64" height="64"></canvas>');
-          });
-          await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-          const url = `http://127.0.0.1:${server.address().port}/`;
-          const extra = process.env.EXTRA_ARGS ? process.env.EXTRA_ARGS.split(' ') : [];
-          const profile = await mkdtemp(join(tmpdir(), 'gprobe-'));
-          const chrome = spawn(process.env.CHROME, [
-            '--headless=new',
-            '--enable-unsafe-webgpu',
-            '--mute-audio',
-            '--no-first-run',
-            '--no-default-browser-check',
-            ...extra,
-            `--user-data-dir=${profile}`,
-            '--remote-debugging-port=0',
-            'about:blank',
-          ], { stdio: ['ignore', 'ignore', 'pipe'] });
-          const gone = new Promise((ok) => chrome.once('exit', ok));
-          let ws;
-          try {
-            const port = await new Promise((ok, fail) => {
-              let t = '';
-              const timer = setTimeout(() => fail(new Error('no debugging port: ' + t)), 30000);
-              chrome.stderr.on('data', (b) => {
-                t += b;
-                const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/.exec(t);
-                if (m) { clearTimeout(timer); ok(m[1]); }
-              });
-              chrome.once('exit', (code) => fail(new Error('chrome exited ' + code + ': ' + t)));
-            });
-            const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page');
-            ws = new WebSocket(target.webSocketDebuggerUrl);
-            await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
-            let id = 0;
-            const pending = new Map();
-            ws.onmessage = (e) => {
-              const m = JSON.parse(e.data);
-              if (m.id && pending.has(m.id)) {
-                const p = pending.get(m.id);
-                pending.delete(m.id);
-                m.error ? p.fail(new Error(JSON.stringify(m.error))) : p.ok(m.result);
-              }
-            };
-            const send = (method, params = {}) => new Promise((ok, fail) => {
-              const n = ++id;
-              pending.set(n, { ok, fail });
-              ws.send(JSON.stringify({ id: n, method, params }));
-            });
-            await send('Page.enable');
-            await send('Page.navigate', { url });
-            await new Promise((ok) => setTimeout(ok, 1000));
-            const res = await send('Runtime.evaluate', {
-              awaitPromise: true,
-              returnByValue: true,
-              expression: `(async () => {
-                const gl = document.getElementById('c').getContext('webgl2');
-                const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
-                const webgl = gl ? {
-                  vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
-                  renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
-                } : null;
-                if (!navigator.gpu) return { isSecureContext, hasGpu: false, webgl };
-                const adapter = await navigator.gpu.requestAdapter();
-                if (!adapter) return { isSecureContext, hasGpu: true, adapter: null, webgl };
-                const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
-                const device = await adapter.requestDevice();
-                const limits = {};
-                for (const k of ['maxTextureDimension2D', 'maxBufferSize', 'maxStorageBufferBindingSize']) limits[k] = device.limits[k];
-                return {
-                  isSecureContext,
-                  hasGpu: true,
-                  webgl,
-                  adapter: {
-                    vendor: info.vendor,
-                    architecture: info.architecture,
-                    device: info.device,
-                    description: info.description,
-                    isFallbackAdapter: adapter.isFallbackAdapter,
-                  },
-                  features: [...adapter.features],
-                  limits,
-                };
-              })()`,
-            });
-            console.log(JSON.stringify(res.result?.value ?? res, null, 2));
-          } finally {
-            ws?.close();
-            chrome.kill();
-            await gone;
-            server.close();
-            await rm(profile, { recursive: true, force: true }).catch(() => {});
+          echo "=== fetch input ===" >> "$LOG"
+          gh release download shots-in -R "$GITHUB_REPOSITORY" -p "in-${JOB_ID}.age" --dir "$WORK" >> "$LOG" 2>&1
+          age -d -i "$KEY" -o "$WORK/in.tar.gz" "$WORK/in-${JOB_ID}.age" >> "$LOG" 2>&1
+          rm -f "$WORK/in-${JOB_ID}.age"
+          tar -xzf "$WORK/in.tar.gz" -C "$IN" >> "$LOG" 2>&1
+          rm -f "$WORK/in.tar.gz"
+
+          # read metadata without printing it to public logs
+          read_meta() {
+            node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m[process.argv[2]] ?? '');" "$IN/job.json" "$1"
           }
-          EOF
-          echo "---PROBE-DEFAULT---"
-          CHROME="$CHROME" node "$RUNNER_TEMP/probe.mjs" || true
-          echo "---PROBE-METAL-IGNORE-BLOCKLIST---"
-          CHROME="$CHROME" EXTRA_ARGS="--use-angle=metal --ignore-gpu-blocklist" node "$RUNNER_TEMP/probe.mjs" || true
-          rm -f "$RUNNER_TEMP/probe.mjs"
+          REF="$(read_meta ref)"
+          CMD="$(read_meta cmd)"
+          DO_NPM_CI="$(read_meta npm_ci)"
+          DO_BUILD="$(read_meta build)"
+          DO_VITE_BUILD="$(read_meta vite_build)"
+          if [ -z "$REF" ] || [ -z "$CMD" ]; then
+            echo "Missing ref or cmd in job.json" >> "$LOG"
+            exit 2
+          fi
+
+          echo "=== checkout ===" >> "$LOG"
+          printf '%s\n' "$PRIVATE_REPO_READ_KEY" | tr -d '\r' > "$SSH_KEY"
+          chmod 600 "$SSH_KEY"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$KNOWN"
+          test -s "$KNOWN"
+          export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN"
+          git -C "$SRC" init -q >> "$LOG" 2>&1
+          git -C "$SRC" remote add origin "git@github.com:${APP_REPO}.git" >> "$LOG" 2>&1
+          git -C "$SRC" fetch --depth 1 origin "$REF" >> "$LOG" 2>&1
+          git -C "$SRC" checkout --detach FETCH_HEAD >> "$LOG" 2>&1
+          rm -f "$SSH_KEY" "$KNOWN"
+
+          # export extra env vars from job.json
+          while IFS= read -r line; do
+            [ -n "$line" ] && export "$line"
+          done < <(node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); for (const [k,v] of Object.entries(m.env||{})) console.log(k+'='+v);" "$IN/job.json")
+
+          if [ "$DO_NPM_CI" = "true" ] || [ "$DO_BUILD" = "true" ] || [ "$DO_VITE_BUILD" = "true" ]; then
+            echo "=== npm ci ===" >> "$LOG"
+            (cd "$SRC" && npm ci) >> "$LOG" 2>&1
+          fi
+          if [ "$DO_BUILD" = "true" ]; then
+            echo "=== npm run build ===" >> "$LOG"
+            (cd "$SRC" && npm run build) >> "$LOG" 2>&1
+          elif [ "$DO_VITE_BUILD" = "true" ]; then
+            echo "=== vite build ===" >> "$LOG"
+            (cd "$SRC" && npx vite build) >> "$LOG" 2>&1
+          fi
+
+          echo "=== job ===" >> "$LOG"
+          CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          export CHROME
+          export HEADLESS_LOCK_DIR="$WORK/lock"
+          export SHOT_SRC="$SRC"
+          export SHOT_IN="$IN"
+          export SHOT_OUT="$OUT"
+          set +e
+          (cd "$SRC" && bash -c "$CMD") >> "$LOG" 2>&1
+          JOB_EXIT=$?
+          set -e
+          echo "=== job exit $JOB_EXIT ===" >> "$LOG"
+          exit "$JOB_EXIT"
+      - name: Seal output
+        if: always()
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/work"
+          OUT="$WORK/out"
+          LOG="$WORK/run.log"
+          mkdir -p "$OUT"
+          [ -f "$LOG" ] && cp "$LOG" "$OUT/run.log"
+          tar -czf "$WORK/out.tar.gz" -C "$OUT" .
+          age -r "$PRIVATE_LOG_RECIPIENT" -o "$RUNNER_TEMP/shot-out.age" "$WORK/out.tar.gz"
+          rm -rf "$WORK"
+          echo "JOB_EXIT=ok" >/dev/null
+      - name: Upload sealed output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: out-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/shot-out.age
+          if-no-files-found: error
+          retention-days: 3
