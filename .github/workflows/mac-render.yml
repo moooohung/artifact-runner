@@ -1,0 +1,130 @@
+name: Render probe
+
+on:
+  push:
+    branches: [feat/mac-render]
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_LOG_RECIPIENT: age13jpu56zyar3dt6mj2t99k3nkz8nh2kqj5ww6qka3h4sh4jmlepcqjny428
+
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install age
+        run: |
+          set -euo pipefail
+          AGE_URL="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz"
+          AGE_SHA256="4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"
+          curl -fsSL "$AGE_URL" -o "$RUNNER_TEMP/age.tar.gz"
+          echo "$AGE_SHA256  $RUNNER_TEMP/age.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+          rm -f "$RUNNER_TEMP/age.tar.gz"
+      - name: Probe graphics adapter
+        run: |
+          set -euo pipefail
+          CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          test -x "$CHROME" || CHROME="$(find /Applications -name 'Google Chrome' -type f 2>/dev/null | head -1)"
+          echo "chrome=$CHROME"
+          "$CHROME" --version
+          uname -m
+          sw_vers
+          cat << 'EOF' > "$RUNNER_TEMP/probe.mjs"
+          import { spawn } from 'node:child_process';
+          import { mkdtemp, rm } from 'node:fs/promises';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+
+          const chromePath = process.env.CHROME;
+          const profile = await mkdtemp(join(tmpdir(), 'gprobe-'));
+          const args = [
+            '--headless=new',
+            '--enable-unsafe-webgpu',
+            '--mute-audio',
+            '--no-first-run',
+            '--no-default-browser-check',
+            `--user-data-dir=${profile}`,
+            '--remote-debugging-port=0',
+            'about:blank',
+          ];
+          const chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+          const gone = new Promise((ok) => chrome.once('exit', ok));
+          let ws;
+          try {
+            const port = await new Promise((ok, fail) => {
+              let t = '';
+              const timer = setTimeout(() => fail(new Error('no debugging port: ' + t)), 30000);
+              chrome.stderr.on('data', (b) => {
+                t += b;
+                const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/.exec(t);
+                if (m) { clearTimeout(timer); ok(m[1]); }
+              });
+              chrome.once('exit', (code) => fail(new Error('chrome exited ' + code + ': ' + t)));
+            });
+            const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page');
+            ws = new WebSocket(target.webSocketDebuggerUrl);
+            await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+            let id = 0;
+            const pending = new Map();
+            ws.onmessage = (e) => {
+              const m = JSON.parse(e.data);
+              if (m.id && pending.has(m.id)) {
+                const p = pending.get(m.id);
+                pending.delete(m.id);
+                m.error ? p.fail(new Error(JSON.stringify(m.error))) : p.ok(m.result);
+              }
+            };
+            const send = (method, params = {}) => new Promise((ok, fail) => {
+              const n = ++id;
+              pending.set(n, { ok, fail });
+              ws.send(JSON.stringify({ id: n, method, params }));
+            });
+            const res = await send('Runtime.evaluate', {
+              awaitPromise: true,
+              returnByValue: true,
+              expression: `(async () => {
+                if (!navigator.gpu) return { hasGpu: false };
+                const adapter = await navigator.gpu.requestAdapter();
+                if (!adapter) return { hasGpu: true, adapter: null };
+                const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
+                const device = await adapter.requestDevice();
+                const limits = {};
+                for (const k of ['maxTextureDimension2D', 'maxBufferSize', 'maxStorageBufferBindingSize']) limits[k] = device.limits[k];
+                return {
+                  hasGpu: true,
+                  adapter: {
+                    vendor: info.vendor,
+                    architecture: info.architecture,
+                    device: info.device,
+                    description: info.description,
+                    isFallbackAdapter: adapter.isFallbackAdapter,
+                  },
+                  features: [...adapter.features],
+                  limits,
+                };
+              })()`,
+            });
+            console.log(JSON.stringify(res, null, 2));
+          } finally {
+            ws?.close();
+            chrome.kill();
+            await gone;
+            await rm(profile, { recursive: true, force: true }).catch(() => {});
+          }
+          EOF
+          echo "---PROBE-DEFAULT---"
+          CHROME="$CHROME" node "$RUNNER_TEMP/probe.mjs" > "$RUNNER_TEMP/probe1.log" 2>&1 || true
+          cat "$RUNNER_TEMP/probe1.log"
+          echo "---PROBE-METAL---"
+          sed -i '' "s/'--enable-unsafe-webgpu',/'--enable-unsafe-webgpu','--use-angle=metal',/" "$RUNNER_TEMP/probe.mjs"
+          CHROME="$CHROME" node "$RUNNER_TEMP/probe.mjs" > "$RUNNER_TEMP/probe2.log" 2>&1 || true
+          cat "$RUNNER_TEMP/probe2.log"
+          rm -f "$RUNNER_TEMP/probe.mjs" "$RUNNER_TEMP/probe1.log" "$RUNNER_TEMP/probe2.log"
