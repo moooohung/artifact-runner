@@ -39,6 +39,27 @@ jobs:
           tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
           rm -f "$RUNNER_TEMP/age.tar.gz"
+      - name: Cache ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/ffmpeg-n8.1.4-45-gf8dfad3613
+          key: ffmpeg-linux-amd64-n8.1.4-45-gf8dfad3613
+      - name: Install ffmpeg
+        run: |
+          set -euo pipefail
+          DIR="$HOME/.local/share/ffmpeg-n8.1.4-45-gf8dfad3613"
+          if [ "${{ steps.ffmpeg-cache.outputs.cache-hit }}" != "true" ]; then
+            URL="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-n8.1.4-45-gf8dfad3613-linux64-gpl-8.1.tar.xz"
+            SHA256="f677b65bcfac45f9bb4e9bccef3394fccb516ca63fdc002e9256bd034dd5105d"
+            curl -fsSL "$URL" -o "$RUNNER_TEMP/ffmpeg.tar.xz"
+            echo "$SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+            mkdir -p "$DIR"
+            tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$DIR" --wildcards --strip-components=2 '*/bin/ffmpeg'
+            chmod +x "$DIR/ffmpeg"
+            rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+          fi
+          echo "$DIR" >> "$GITHUB_PATH"
       - name: Run sealed job
         env:
           GH_TOKEN: ${{ github.token }}
