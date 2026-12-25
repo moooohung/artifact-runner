@@ -594,12 +594,19 @@ jobs:
           SITE_AGE_RECIPIENT: age1duk84wl7p9q2lsmw5xwweurcflz75f3qdlxkzl0p5dfp8paj63pswtmlgj
         run: |
           # the app's own lists set how many models and course places ship, so a new one needs no edit here
-          model_count=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log([...names.MODEL_SOURCES, ...(names.PLACE_SOURCES ?? [])].length)")
-          model_names=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log([...names.MODEL_SOURCES, ...(names.PLACE_SOURCES ?? [])].map((n) => n.replace(/^.*\//, '').replace(/\.bin\$/, '')).join('|'))")
+          model_count=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log(Object.values(names).filter(Array.isArray).flat().filter((n) => /\.bin\$/.test(n)).length)")
+          small_count=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log([...names.MODEL_SOURCES, ...(names.PLACE_SOURCES ?? [])].length)")
+          model_names=$(node --input-type=module -e "import * as names from './tools/asset-names.mjs'; console.log(Object.values(names).filter(Array.isArray).flat().filter((n) => /\.bin\$/.test(n)).map((n) => n.replace(/^.*\//, '').replace(/\.bin\$/, '')).join('|'))")
           test "$model_count" -gt 0
           models=(dist/assets/*.bin)
           test "${#models[@]}" -eq "$model_count"
-          for model in "${models[@]}"; do test -s "$model" && test "$(wc -c < "$model")" -le 307200; done
+          large=0
+          for model in "${models[@]}"; do
+            size=$(wc -c < "$model")
+            test "$size" -gt 0 && test "$size" -le 8388608
+            if [ "$size" -gt 307200 ]; then large=$((large + 1)); fi
+          done
+          test "$large" -le $((model_count - small_count))
           test -d dist/private
           echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > dist/.build
           # packed side by side to save time; both still come from this one dist
