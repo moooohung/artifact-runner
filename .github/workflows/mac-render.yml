@@ -18,44 +18,38 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install age
-        run: |
-          set -euo pipefail
-          AGE_URL="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz"
-          AGE_SHA256="4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"
-          curl -fsSL "$AGE_URL" -o "$RUNNER_TEMP/age.tar.gz"
-          echo "$AGE_SHA256  $RUNNER_TEMP/age.tar.gz" | shasum -a 256 -c -
-          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
-          rm -f "$RUNNER_TEMP/age.tar.gz"
       - name: Probe graphics adapter
         run: |
           set -euo pipefail
           CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-          test -x "$CHROME" || CHROME="$(find /Applications -name 'Google Chrome' -type f 2>/dev/null | head -1)"
-          echo "chrome=$CHROME"
           "$CHROME" --version
-          uname -m
-          sw_vers
+          system_profiler SPDisplaysDataType || true
           cat << 'EOF' > "$RUNNER_TEMP/probe.mjs"
           import { spawn } from 'node:child_process';
+          import { createServer } from 'node:http';
           import { mkdtemp, rm } from 'node:fs/promises';
           import { tmpdir } from 'node:os';
           import { join } from 'node:path';
 
-          const chromePath = process.env.CHROME;
+          const server = createServer((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<!doctype html><canvas id="c" width="64" height="64"></canvas>');
+          });
+          await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+          const url = `http://127.0.0.1:${server.address().port}/`;
+          const extra = process.env.EXTRA_ARGS ? process.env.EXTRA_ARGS.split(' ') : [];
           const profile = await mkdtemp(join(tmpdir(), 'gprobe-'));
-          const args = [
+          const chrome = spawn(process.env.CHROME, [
             '--headless=new',
             '--enable-unsafe-webgpu',
             '--mute-audio',
             '--no-first-run',
             '--no-default-browser-check',
+            ...extra,
             `--user-data-dir=${profile}`,
             '--remote-debugging-port=0',
             'about:blank',
-          ];
-          const chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+          ], { stdio: ['ignore', 'ignore', 'pipe'] });
           const gone = new Promise((ok) => chrome.once('exit', ok));
           let ws;
           try {
@@ -87,19 +81,30 @@ jobs:
               pending.set(n, { ok, fail });
               ws.send(JSON.stringify({ id: n, method, params }));
             });
+            await send('Page.enable');
+            await send('Page.navigate', { url });
+            await new Promise((ok) => setTimeout(ok, 1000));
             const res = await send('Runtime.evaluate', {
               awaitPromise: true,
               returnByValue: true,
               expression: `(async () => {
-                if (!navigator.gpu) return { hasGpu: false };
+                const gl = document.getElementById('c').getContext('webgl2');
+                const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+                const webgl = gl ? {
+                  vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+                  renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+                } : null;
+                if (!navigator.gpu) return { isSecureContext, hasGpu: false, webgl };
                 const adapter = await navigator.gpu.requestAdapter();
-                if (!adapter) return { hasGpu: true, adapter: null };
+                if (!adapter) return { isSecureContext, hasGpu: true, adapter: null, webgl };
                 const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
                 const device = await adapter.requestDevice();
                 const limits = {};
                 for (const k of ['maxTextureDimension2D', 'maxBufferSize', 'maxStorageBufferBindingSize']) limits[k] = device.limits[k];
                 return {
+                  isSecureContext,
                   hasGpu: true,
+                  webgl,
                   adapter: {
                     vendor: info.vendor,
                     architecture: info.architecture,
@@ -112,19 +117,17 @@ jobs:
                 };
               })()`,
             });
-            console.log(JSON.stringify(res, null, 2));
+            console.log(JSON.stringify(res.result?.value ?? res, null, 2));
           } finally {
             ws?.close();
             chrome.kill();
             await gone;
+            server.close();
             await rm(profile, { recursive: true, force: true }).catch(() => {});
           }
           EOF
           echo "---PROBE-DEFAULT---"
-          CHROME="$CHROME" node "$RUNNER_TEMP/probe.mjs" > "$RUNNER_TEMP/probe1.log" 2>&1 || true
-          cat "$RUNNER_TEMP/probe1.log"
-          echo "---PROBE-METAL---"
-          sed -i '' "s/'--enable-unsafe-webgpu',/'--enable-unsafe-webgpu','--use-angle=metal',/" "$RUNNER_TEMP/probe.mjs"
-          CHROME="$CHROME" node "$RUNNER_TEMP/probe.mjs" > "$RUNNER_TEMP/probe2.log" 2>&1 || true
-          cat "$RUNNER_TEMP/probe2.log"
-          rm -f "$RUNNER_TEMP/probe.mjs" "$RUNNER_TEMP/probe1.log" "$RUNNER_TEMP/probe2.log"
+          CHROME="$CHROME" node "$RUNNER_TEMP/probe.mjs" || true
+          echo "---PROBE-METAL-IGNORE-BLOCKLIST---"
+          CHROME="$CHROME" EXTRA_ARGS="--use-angle=metal --ignore-gpu-blocklist" node "$RUNNER_TEMP/probe.mjs" || true
+          rm -f "$RUNNER_TEMP/probe.mjs"
