@@ -146,7 +146,7 @@ jobs:
           LOG="$WORK/run.log"
           mkdir -p "$OUT"
           [ -f "$LOG" ] && cp "$LOG" "$OUT/run.log"
-          tar -czf "$WORK/out.tar.gz" -C "$OUT" .
+          GZIP=-1 tar -czf "$WORK/out.tar.gz" -C "$OUT" .
           age -r "$PRIVATE_LOG_RECIPIENT" -o "$RUNNER_TEMP/shot-out.age" "$WORK/out.tar.gz"
           rm -rf "$WORK"
           echo "JOB_EXIT=ok" >/dev/null
