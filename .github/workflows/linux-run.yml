@@ -7,6 +7,11 @@ on:
         description: Opaque job id
         required: true
         type: string
+      shards:
+        description: Number of matrix shards (1-15)
+        required: false
+        default: '1'
+        type: string
 
 run-name: ${{ inputs.job_id }}
 
@@ -22,9 +27,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      shards: ${{ steps.set.outputs.shards }}
+    steps:
+      - id: set
+        env:
+          SHARDS: ${{ inputs.shards || '1' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SHARDS" =~ ^[0-9]+$ ]] || [ "$SHARDS" -lt 1 ] || [ "$SHARDS" -gt 15 ]; then
+            echo "Invalid shard count" >&2
+            exit 2
+          fi
+          JSON="["
+          for i in $(seq 1 "$SHARDS"); do
+            [ "$i" -gt 1 ] && JSON+=","
+            JSON+="$i"
+          done
+          JSON+="]"
+          echo "shards=$JSON" >> "$GITHUB_OUTPUT"
+
   run:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -64,6 +97,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           JOB_ID: ${{ inputs.job_id }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.shards || '1' }}
           APP_REPO: ${{ secrets.APP_REPO }}
           PRIVATE_REPO_READ_KEY: ${{ secrets.PRIVATE_REPO_READ_KEY }}
           RUNNER_AGE_IDENTITY: ${{ secrets.RUNNER_AGE_IDENTITY }}
@@ -146,6 +181,7 @@ jobs:
           export SHOT_SRC="$SRC"
           export SHOT_IN="$IN"
           export SHOT_OUT="$OUT/files"
+          export SHARD_INDEX SHARD_COUNT
           set +e
           (cd "$SRC" && bash -c "$CMD") >> "$LOG" 2>&1
           JOB_EXIT=$?
@@ -183,7 +219,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: out-${{ inputs.job_id }}
+          name: ${{ (inputs.shards || '1') == '1' && format('out-{0}', inputs.job_id) || format('out-{0}-{1}', inputs.job_id, matrix.shard) }}
           path: ${{ runner.temp }}/shot-out.age
           if-no-files-found: error
           retention-days: 3
