@@ -70,7 +70,8 @@ jobs:
           echo "=== fetch input ===" >> "$LOG"
           gh release download shots-in -R "$GITHUB_REPOSITORY" -p "in-${JOB_ID}.age" --dir "$WORK" >> "$LOG" 2>&1
           age -d -i "$KEY" -o "$WORK/in.tar.gz" "$WORK/in-${JOB_ID}.age" >> "$LOG" 2>&1
-          rm -f "$WORK/in-${JOB_ID}.age"
+          rm -f "$WORK/in-${JOB_ID}.age" "$KEY"
+          unset RUNNER_AGE_IDENTITY
           tar -xzf "$WORK/in.tar.gz" -C "$IN" >> "$LOG" 2>&1
           rm -f "$WORK/in.tar.gz"
 
@@ -99,6 +100,7 @@ jobs:
           git -C "$SRC" fetch --depth 1 origin "$REF" >> "$LOG" 2>&1
           git -C "$SRC" checkout --detach FETCH_HEAD >> "$LOG" 2>&1
           rm -f "$SSH_KEY" "$KNOWN"
+          unset PRIVATE_REPO_READ_KEY APP_REPO GH_TOKEN GIT_SSH_COMMAND
 
           # export extra env vars from job.json
           while IFS= read -r line; do
