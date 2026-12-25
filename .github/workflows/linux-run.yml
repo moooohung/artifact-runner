@@ -88,7 +88,10 @@ jobs:
           printf '%s' "$RUNNER_AGE_IDENTITY" > "$KEY"
           chmod 600 "$KEY"
 
-          echo "=== fetch input ===" >> "$LOG"
+          T0=$(date +%s)
+          mark() { echo "=== $1 (+$(( $(date +%s) - T0 ))s) ===" >> "$LOG"; }
+
+          mark "fetch input"
           gh release download shots-in -R "$GITHUB_REPOSITORY" -p "in-${JOB_ID}.age" --dir "$WORK" >> "$LOG" 2>&1
           age -d -i "$KEY" -o "$WORK/in.tar.gz" "$WORK/in-${JOB_ID}.age" >> "$LOG" 2>&1
           rm -f "$WORK/in-${JOB_ID}.age" "$KEY"
@@ -109,7 +112,7 @@ jobs:
             exit 2
           fi
 
-          echo "=== checkout ===" >> "$LOG"
+          mark "checkout"
           printf '%s\n' "$PRIVATE_REPO_READ_KEY" | tr -d '\r' > "$SSH_KEY"
           chmod 600 "$SSH_KEY"
           gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$KNOWN"
@@ -117,7 +120,7 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN"
           git -C "$SRC" init -q >> "$LOG" 2>&1
           git -C "$SRC" remote add origin "git@github.com:${APP_REPO}.git" >> "$LOG" 2>&1
-          git -C "$SRC" fetch --depth 1 origin "$REF" >> "$LOG" 2>&1
+          git -C "$SRC" fetch --depth 1 --no-tags origin "$REF" >> "$LOG" 2>&1
           git -C "$SRC" checkout --detach FETCH_HEAD >> "$LOG" 2>&1
           rm -f "$SSH_KEY" "$KNOWN"
           unset PRIVATE_REPO_READ_KEY APP_REPO GH_TOKEN GIT_SSH_COMMAND
@@ -127,18 +130,18 @@ jobs:
           done < <(node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); for (const [k,v] of Object.entries(m.env||{})) console.log(k+'='+v);" "$IN/job.json")
 
           if [ "$DO_NPM_CI" = "true" ] || [ "$DO_BUILD" = "true" ] || [ "$DO_VITE_BUILD" = "true" ]; then
-            echo "=== npm ci ===" >> "$LOG"
-            (cd "$SRC" && npm ci) >> "$LOG" 2>&1
+            mark "npm ci"
+            (cd "$SRC" && npm ci --no-audit --no-fund --prefer-offline) >> "$LOG" 2>&1
           fi
           if [ "$DO_BUILD" = "true" ]; then
-            echo "=== npm run build ===" >> "$LOG"
+            mark "npm run build"
             (cd "$SRC" && npm run build) >> "$LOG" 2>&1
           elif [ "$DO_VITE_BUILD" = "true" ]; then
-            echo "=== vite build ===" >> "$LOG"
+            mark "vite build"
             (cd "$SRC" && npx vite build) >> "$LOG" 2>&1
           fi
 
-          echo "=== job ===" >> "$LOG"
+          mark "job"
           export HEADLESS_LOCK_DIR="$WORK/lock"
           export SHOT_SRC="$SRC"
           export SHOT_IN="$IN"
@@ -148,7 +151,7 @@ jobs:
           JOB_EXIT=$?
           set -e
           printf '%s\n' "$JOB_EXIT" > "$OUT/exit-code.txt"
-          echo "=== job exit $JOB_EXIT ===" >> "$LOG"
+          mark "job exit $JOB_EXIT"
 
           while IFS= read -r pat; do
             [ -z "$pat" ] && continue
