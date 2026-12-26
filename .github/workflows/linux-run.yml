@@ -201,6 +201,28 @@ jobs:
           done < <(node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); for (const p of (m.out_paths||[])) console.log(p);" "$IN/job.json")
 
           exit "$JOB_EXIT"
+      - name: Run hunt bench alone
+        if: always() && matrix.shard == 1
+        run: |
+          set -uo pipefail
+          WORK="$RUNNER_TEMP/work"
+          SRC="$WORK/src"
+          IN="$WORK/in"
+          OUT="$WORK/out"
+          [ -f "$IN/job.json" ] || exit 0
+          WANT="$(node -e "const m = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m.bench === true ? 'yes' : '');" "$IN/job.json")"
+          [ -n "$WANT" ] || exit 0
+          mkdir -p "$OUT"
+          HAS=""
+          [ -f "$SRC/package.json" ] && HAS="$(node -e "const p = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.scripts && p.scripts['test:hunt-bench'] ? 'yes' : '');" "$SRC/package.json")"
+          if [ -z "$HAS" ]; then
+            echo "no test:hunt-bench script in the tested commit; bench not run" > "$WORK/bench.log"
+            echo 0 > "$OUT/bench-exit.txt"
+            exit 0
+          fi
+          if (cd "$SRC" && npm run test:hunt-bench) > "$WORK/bench.log" 2>&1; then code=0; else code=$?; fi
+          echo "$code" > "$OUT/bench-exit.txt"
+          exit "$code"
       - name: Seal output
         if: always()
         env:
@@ -212,6 +234,7 @@ jobs:
           LOG="$WORK/run.log"
           mkdir -p "$OUT"
           [ -f "$LOG" ] && cp "$LOG" "$OUT/run.log"
+          [ -f "$WORK/bench.log" ] && cp "$WORK/bench.log" "$OUT/bench.log"
           GZIP=-1 tar -czf "$WORK/out.tar.gz" -C "$OUT" .
           age -r "$PRIVATE_LOG_RECIPIENT" -o "$RUNNER_TEMP/shot-out.age" "$WORK/out.tar.gz"
           rm -rf "$WORK"
