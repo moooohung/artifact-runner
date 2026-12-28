@@ -485,10 +485,11 @@ jobs:
           mkdir -p .private/history-portraits/dist
           cp -a dist/.avatars dist/avatars .private/history-portraits/dist/
       - name: Install the avatar runtime builder
-        # Pinned to the wasm-bindgen crate version the app's tools/browser-avatar-wasm locks.
+        # The version of the wasm-bindgen crate that the app's tools/browser-avatar-wasm locks.
         run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -qx 'wasm-bindgen 0.2.130'; then
-            cargo install --locked wasm-bindgen-cli --version 0.2.130
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' tools/browser-avatar-wasm/Cargo.lock)
+          if ! wasm-bindgen --version 2>/dev/null | grep -qx "wasm-bindgen $version"; then
+            cargo install --locked wasm-bindgen-cli --version "=$version"
           fi
       - name: Build private site
         env:
