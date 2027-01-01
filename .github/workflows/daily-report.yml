@@ -308,6 +308,16 @@ jobs:
             bash tools/age-file.sh open .cache/bundle.tar.gz.age .cache/bundle.tar.gz
             tar -xzf .cache/bundle.tar.gz -C .cache/lib/current
             rm -f .cache/bundle.tar.gz.age .cache/bundle.tar.gz
+            assets=$(gh release view bundle --json assets --jq '.assets[].name')
+            if printf '%s\n' "$assets" | grep -Fxq acts.tar.gz.age; then
+              mkdir -p .cache/lib/acts
+              gh release download bundle --pattern acts.tar.gz.age --output .cache/acts.tar.gz.age
+              bash tools/age-file.sh open .cache/acts.tar.gz.age .cache/acts.tar.gz
+              tar -xzf .cache/acts.tar.gz -C .cache/lib/acts
+              rm -f .cache/acts.tar.gz.age .cache/acts.tar.gz
+            else
+              echo "the bundle release has no acts library; building without it"
+            fi
           else
             echo "bundle release is absent; keeping portraits"
           fi
@@ -505,6 +515,26 @@ jobs:
             echo "Private build failed with exit code $status; output withheld" >&2
             exit "$status"
           fi
+      # the site still goes out; the last step fails the run, so that a set without its acts is not missed
+      - name: Check the acts of the composed sets
+        run: |
+          if [ ! -f .cache/lib/acts/library.json.gz ]; then
+            echo "no acts library; no set has acts"
+            exit 0
+          fi
+          total=0
+          without=0
+          for set in dist/assets/motions/*/; do
+            total=$((total + 1))
+            for name in acts.json acts.webp deeds.webp; do
+              if [ ! -s "$set$name" ]; then without=$((without + 1)); break; fi
+            done
+          done
+          echo "$((total - without)) of $total sets have acts"
+          if [ "$without" != 0 ]; then
+            echo "::warning::$without of $total sets have no acts although the acts library is installed"
+            echo "SETS_WITHOUT_ACTS=$without" >> "$GITHUB_ENV"
+          fi
       - name: Check private bundle
         run: |
           status=0
@@ -678,4 +708,9 @@ jobs:
         if: env.DEFAULT_CRAWL_FAILED == '1'
         run: |
           echo "The guild this run had to crawl was not crawled; the site kept its previous snapshot" >&2
+          exit 1
+      - name: Fail when a composed set has no acts
+        if: env.SETS_WITHOUT_ACTS != ''
+        run: |
+          echo "$SETS_WITHOUT_ACTS composed sets have no acts; the site was published without them" >&2
           exit 1
