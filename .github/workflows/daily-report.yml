@@ -29,6 +29,7 @@ env:
   # private step logs name members and this repository is public: they leave the runner sealed, also to the owner's local key
   PRIVATE_LOG_RECIPIENT: age13jpu56zyar3dt6mj2t99k3nkz8nh2kqj5ww6qka3h4sh4jmlepcqjny428
 
+# SITE_SOURCE_REF (repository variable) holds the site's code at one commit while the data goes on; unset, it is main
 concurrency:
   # One run at a time: a cron, a poller dispatch and a manual run never crawl or publish in parallel. GitHub keeps one
   # pending run and a newer trigger replaces it, so a waiting manual run can be dropped by a cron or dispatch (and the
@@ -53,7 +54,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ secrets.APP_REPO }}
-          ref: main
+          ref: ${{ vars.SITE_SOURCE_REF || 'main' }}
           path: source
           ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
           persist-credentials: false
@@ -227,7 +228,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ secrets.APP_REPO }}
-          ref: main
+          ref: ${{ vars.SITE_SOURCE_REF || 'main' }}
           path: source
           ssh-key: ${{ secrets.PRIVATE_REPO_READ_KEY }}
           persist-credentials: false
